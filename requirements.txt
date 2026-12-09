@@ -1,0 +1,5 @@
+PySide6>=6.6.0
+aiohttp>=3.9.0
+curl_cffi>=0.7.0
+obsws-python>=1.7.0
+yt-dlp>=2024.1.0

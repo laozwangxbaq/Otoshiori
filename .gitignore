@@ -1,0 +1,29 @@
+# Local SQLite database & sensitive runtime secrets (OBS password & proxy)
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/secrets.local.json
+.env
+
+# Cached avatars, temp segments & local binaries
+cache/
+bin/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+
+# PyInstaller build outputs & portable EXE artifacts
+build/
+dist/
+*.spec
+release/
+*.log
+
+# Virtual environments & IDE files
+.venv/
+venv/
+.vscode/
+.idea/
