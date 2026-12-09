@@ -22,7 +22,7 @@
 
 ### 方式一：绿色版 EXE（推荐，免安装）
 
-1. 将 `Otoshiori.exe` 放到任意文件夹（无需安装，不会写入系统目录）。
+1. 前往本仓库右侧的 **[Releases 页面](https://github.com/laozwangxbaq/Otoshiori/releases)** 下载最新版 `Otoshiori.exe`，放到任意文件夹（无需安装，不会写入系统目录）。
 2. 如需使用**本地 MP3 / MP4 录制**：
    - 若系统已配置 FFmpeg 环境变量，可直接运行；
    - 或将 `ffmpeg.exe` 放到 `Otoshiori.exe` 同级的 `bin\` 文件夹中（即 `bin\ffmpeg.exe`）。
