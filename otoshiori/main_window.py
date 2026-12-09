@@ -1034,10 +1034,15 @@ class MainWindow(QMainWindow):
 
         self.monitor_layout.addStretch(1)
         if sb is not None:
+            container = self.page_monitor.widget()
+            if container is not None:
+                self.monitor_layout.activate()
+                container.adjustSize()
+
             def _restore_scroll(val: int = prev_scroll) -> None:
                 bar = self.page_monitor.verticalScrollBar()
                 if bar is not None:
-                    bar.setValue(min(val, bar.maximum()))
+                    bar.setValue(min(val, bar.maximum()) if bar.maximum() > 0 else val)
 
             _restore_scroll()
             QTimer.singleShot(0, _restore_scroll)
