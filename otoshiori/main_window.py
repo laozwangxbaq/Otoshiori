@@ -1298,9 +1298,8 @@ class MainWindow(QMainWindow):
     def _collect_streamer_sessions(
         self, s: Streamer, max_items: int = 5
     ) -> list[LiveSessionRecord]:
-        from datetime import datetime
-
-        sessions = self.storage.load_live_sessions(s.username, limit=20)
+        """Return only genuine TikTok live sessions (never mixed with local recording logs)."""
+        sessions = self.storage.load_live_sessions(s.username, limit=max_items)
         if not sessions and (s.last_start_time > 0 or s.last_finish_time > 0):
             sessions = [
                 LiveSessionRecord(
@@ -1311,46 +1310,6 @@ class MainWindow(QMainWindow):
                     title=s.room_title,
                 )
             ]
-
-        # Also merge non-overlapping past recording history entries so users immediately
-        # see up to `max_items` recent sessions even before new live_sessions accumulate.
-        uname_low = s.username.lstrip("@").strip().lower()
-        for hrec in self.history:
-            if len(sessions) >= max_items:
-                break
-            if hrec.username.lstrip("@").strip().lower() != uname_low:
-                continue
-            try:
-                st_ts = int(
-                    datetime.strptime(hrec.started_at, "%Y-%m-%d %H:%M:%S").timestamp()
-                )
-                ed_ts = int(
-                    datetime.strptime(hrec.ended_at, "%Y-%m-%d %H:%M:%S").timestamp()
-                )
-            except Exception:
-                continue
-            overlaps = False
-            for ex in sessions:
-                ex_s = ex.start_time or ex.finish_time
-                ex_e = ex.finish_time or (ex_s + 7200)
-                if ex_s > 0 and not (ed_ts < ex_s - 1200 or st_ts > ex_e + 1200):
-                    overlaps = True
-                    break
-            if not overlaps:
-                sessions.append(
-                    LiveSessionRecord(
-                        room_id=f"rec_{hrec.id}",
-                        username=uname_low,
-                        start_time=st_ts,
-                        finish_time=ed_ts,
-                        title="",
-                    )
-                )
-
-        sessions.sort(
-            key=lambda r: r.start_time if r.start_time > 0 else r.finish_time,
-            reverse=True,
-        )
         return sessions[:max_items]
 
     def _on_open_live_history(self, streamer_id: str) -> None:
