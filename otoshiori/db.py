@@ -200,6 +200,8 @@ class StorageManager:
             settings.active_group = prefs["active_group"]
         if "mini_window_enabled" in prefs:
             settings.mini_window_enabled = prefs["mini_window_enabled"] == "1"
+        if "watch_streamer_id" in prefs:
+            settings.watch_streamer_id = str(prefs["watch_streamer_id"]).strip()
         if "obs_profiles_cache" in prefs:
             try:
                 arr = json.loads(prefs["obs_profiles_cache"])
@@ -238,6 +240,7 @@ class StorageManager:
             ("sort_mode", settings.sort_mode),
             ("active_group", settings.active_group),
             ("mini_window_enabled", "1" if settings.mini_window_enabled else "0"),
+            ("watch_streamer_id", settings.watch_streamer_id),
             (
                 "obs_profiles_cache",
                 json.dumps(settings.obs_profiles_cache, ensure_ascii=False),

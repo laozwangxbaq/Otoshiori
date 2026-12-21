@@ -514,5 +514,6 @@ class AppSettings:
     sort_mode: str = "status"
     active_group: str = ""
     mini_window_enabled: bool = False
+    watch_streamer_id: str = ""
     obs_profiles_cache: list[str] = field(default_factory=list)
     obs_current_profile: str = ""

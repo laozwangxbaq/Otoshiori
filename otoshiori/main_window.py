@@ -47,10 +47,8 @@ from .dialogs import (
 )
 from .floating_widget import DesktopFloatingWidget
 from .i18n import i18n
-from .live_history_panel import LiveHistoryOverlayPanel
 from .models import (
     AVATAR_PALETTE,
-    LiveSessionRecord,
     RecordingRecord,
     Streamer,
     extract_tiktok_username,
@@ -86,6 +84,7 @@ from .widgets import (
     PinBadgeButton,
     SortToggleBar,
     SpeedBadge,
+    StarWatchButton,
     StatusCapsule,
     ThemeCycleButton,
     TikTokStatusBadge,
@@ -155,7 +154,7 @@ class StreamerCardWidget(QFrame):
 
     open_live_requested = Signal(str)
     open_folder_requested = Signal(str)
-    live_history_requested = Signal(str)
+    watch_toggle_requested = Signal(str)
     pin_toggle_requested = Signal(str)
     group_assign_requested = Signal(str, str)
     new_group_for_streamer_requested = Signal(str)
@@ -172,6 +171,7 @@ class StreamerCardWidget(QFrame):
         groups: list[str],
         obs_profiles: list[str],
         current_obs_profile: str,
+        is_watched: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -280,7 +280,7 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.btn_record)
 
-        # 7. Dedicated Open Streamer Recording Folder + Recent Live History Clock + '⋯' menu button
+        # 7. Dedicated Open Streamer Recording Folder + Exclusive Watch Star + '⋯' menu button
         self.btn_folder = VectorIconButton("folder", size=28, framed=False)
         self.btn_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_folder.clicked.connect(
@@ -288,13 +288,11 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.btn_folder)
 
-        self.btn_history = VectorIconButton("clock", size=28, framed=False)
-        self.btn_history.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_history.setToolTip(i18n.t("live_history_tip"))
-        self.btn_history.clicked.connect(
-            lambda: self.live_history_requested.emit(self.streamer.id)
+        self.btn_watch = StarWatchButton(active=is_watched, size=28)
+        self.btn_watch.clicked.connect(
+            lambda: self.watch_toggle_requested.emit(self.streamer.id)
         )
-        row.addWidget(self.btn_history)
+        row.addWidget(self.btn_watch)
 
         self.btn_more = VectorIconButton("more", size=28, framed=False)
         self.btn_more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -334,9 +332,11 @@ class StreamerCardWidget(QFrame):
             s.formatted_live_elapsed,
         )
 
+    def set_watched(self, watched: bool) -> None:
+        self.btn_watch.set_active(watched)
+
     def _refresh_last_offline_label(self, *_args) -> None:
         s = self.streamer
-        self.btn_history.setToolTip(i18n.t("live_history_tip"))
         self.lbl_last_offline.setStyleSheet(
             f"font-size: 11px; color: {theme_mgr.c('text_muted')}; "
             "background: transparent; border: none;"
@@ -653,6 +653,12 @@ class MainWindow(QMainWindow):
         self.history: list[RecordingRecord] = self.storage.load_history()
         self._card_widgets: dict[str, StreamerCardWidget] = {}
         self._speed_sampler = NetSpeedSampler()
+        self._watch_opened_session: tuple[str, str] = ("", "")
+        if self.settings.watch_streamer_id and not any(
+            s.id == self.settings.watch_streamer_id for s in self.streamers
+        ):
+            self.settings.watch_streamer_id = ""
+            self.storage.set_preference("watch_streamer_id", "")
 
         self.app_icon = create_app_icon()
         self.setWindowIcon(self.app_icon)
@@ -684,9 +690,6 @@ class MainWindow(QMainWindow):
         self.monitor_engine.profile_fetched.connect(self._on_profile_fetched)
         self.monitor_engine.status_updated.connect(self._on_status_updated)
         self.monitor_engine.last_live_updated.connect(self._on_last_live_updated)
-        self.monitor_engine.live_history_fetched.connect(
-            self._on_live_history_fetched
-        )
         self.monitor_engine.streamer_went_live.connect(
             self._on_streamer_went_live
         )
@@ -704,7 +707,7 @@ class MainWindow(QMainWindow):
         self._speed_timer.timeout.connect(self._tick_net_speed)
 
         self._build_ui()
-        self.live_history_panel = LiveHistoryOverlayPanel(self)
+        self._setup_toast()
         self._setup_tray()
         self._apply_sort_and_rebuild_cards()
         self._rebuild_history_cards()
@@ -748,8 +751,38 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "live_history_panel") and self.live_history_panel is not None:
-            self.live_history_panel.clamp_to_parent()
+        self._reposition_toast()
+
+    def _setup_toast(self) -> None:
+        self._toast_lbl = QLabel(self)
+        self._toast_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._toast_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._toast_lbl.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast_lbl.hide)
+
+    def _reposition_toast(self) -> None:
+        if hasattr(self, "_toast_lbl") and self._toast_lbl.isVisible():
+            self._toast_lbl.adjustSize()
+            x = (self.width() - self._toast_lbl.width()) // 2
+            self._toast_lbl.move(max(12, x), 72)
+
+    def _show_toast(self, text: str, duration_ms: int = 2200) -> None:
+        c = theme_mgr.colors
+        self._toast_lbl.setText(text)
+        self._toast_lbl.setStyleSheet(
+            f"background-color: {c['bg_elevated']}; "
+            f"color: {c['text_primary']}; "
+            f"border: 1px solid {c['border_hover']}; "
+            "border-radius: 10px; padding: 7px 18px; "
+            "font-size: 12.5px; font-weight: 500;"
+        )
+        self._toast_lbl.adjustSize()
+        self._toast_lbl.show()
+        self._toast_lbl.raise_()
+        self._reposition_toast()
+        self._toast_timer.start(duration_ms)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -1055,10 +1088,11 @@ class MainWindow(QMainWindow):
                 groups=self.groups,
                 obs_profiles=self.settings.obs_profiles_cache,
                 current_obs_profile=self.settings.obs_current_profile,
+                is_watched=(s.id == self.settings.watch_streamer_id),
             )
             card.open_live_requested.connect(self._on_open_live_page)
             card.open_folder_requested.connect(self._on_open_streamer_folder)
-            card.live_history_requested.connect(self._on_open_live_history)
+            card.watch_toggle_requested.connect(self._on_toggle_watch_streamer)
             card.pin_toggle_requested.connect(self._on_toggle_pin)
             card.group_assign_requested.connect(self._assign_streamer_group)
             card.new_group_for_streamer_requested.connect(
@@ -1260,6 +1294,9 @@ class MainWindow(QMainWindow):
             self._sync_ui_timers()
             self.mini_window.refresh_snapshot()
 
+        if new_status == "status_live" and prev == "status_offline":
+            self._maybe_auto_open_watch_page(s)
+
     def _on_last_live_updated(
         self,
         streamer_id: str,
@@ -1295,44 +1332,41 @@ class MainWindow(QMainWindow):
         if card is not None:
             card._refresh_last_offline_label()
 
-    def _collect_streamer_sessions(
-        self, s: Streamer, max_items: int = 5
-    ) -> list[LiveSessionRecord]:
-        """Return only genuine TikTok live sessions (never mixed with local recording logs)."""
-        sessions = self.storage.load_live_sessions(s.username, limit=max_items)
-        if not sessions and (s.last_start_time > 0 or s.last_finish_time > 0):
-            sessions = [
-                LiveSessionRecord(
-                    room_id=s.last_room_id or "latest",
-                    username=s.username,
-                    start_time=s.last_start_time,
-                    finish_time=s.last_finish_time,
-                    title=s.room_title,
-                )
-            ]
-        return sessions[:max_items]
-
-    def _on_open_live_history(self, streamer_id: str) -> None:
+    def _on_toggle_watch_streamer(self, streamer_id: str) -> None:
         s = self._find_streamer(streamer_id)
         if s is None:
             return
-        sessions = self._collect_streamer_sessions(s)
-        self.live_history_panel.open_for_streamer(s, sessions, loading=True)
-        self.monitor_engine.sync_streamers(self.streamers)
-        self.monitor_engine.request_live_history_lookup(streamer_id)
+        prev_id = self.settings.watch_streamer_id
+        if prev_id == streamer_id:
+            self.settings.watch_streamer_id = ""
+            msg = i18n.t("watch_disabled")
+        elif prev_id:
+            self.settings.watch_streamer_id = streamer_id
+            msg = i18n.t("watch_switched")
+        else:
+            self.settings.watch_streamer_id = streamer_id
+            msg = i18n.t("watch_enabled")
 
-    def _on_live_history_fetched(self, streamer_id: str, info: dict) -> None:
-        s = self._find_streamer(streamer_id)
-        if s is None:
+        self.storage.set_preference(
+            "watch_streamer_id", self.settings.watch_streamer_id
+        )
+        for cid, card in self._card_widgets.items():
+            card.set_watched(cid == self.settings.watch_streamer_id)
+        self._show_toast(msg)
+
+    def _maybe_auto_open_watch_page(self, s: Streamer) -> None:
+        if not self.settings.watch_streamer_id or s.id != self.settings.watch_streamer_id:
             return
-        err_note = ""
-        if not info.get("ok"):
-            err_note = i18n.t("live_history_fetch_failed")
-        sessions = self._collect_streamer_sessions(s)
-        if self.live_history_panel.current_streamer_id == streamer_id:
-            self.live_history_panel.update_sessions(
-                s, sessions, loading=False, error_note=err_note
-            )
+        session_token = s.room_id or (
+            str(s.live_create_time) if s.live_create_time > 0 else "live"
+        )
+        key = (s.id, session_token)
+        if self._watch_opened_session == key:
+            return
+        self._watch_opened_session = key
+        open_url_in_configured_browser(
+            self.settings.browser_path, s.live_page_url, new_window=True
+        )
 
     def _on_streamer_went_live(
         self, streamer_id: str, room_title: str, extra_note_key: str
@@ -1340,6 +1374,7 @@ class MainWindow(QMainWindow):
         s = self._find_streamer(streamer_id)
         if s is None:
             return
+        self._maybe_auto_open_watch_page(s)
         if not s.monitor_enabled and not extra_note_key:
             return
         self.show_live_notification(s, room_title, extra_note_key)
@@ -1650,6 +1685,9 @@ class MainWindow(QMainWindow):
                 )
 
     def _delete_streamer(self, streamer_id: str) -> None:
+        if self.settings.watch_streamer_id == streamer_id:
+            self.settings.watch_streamer_id = ""
+            self.storage.set_preference("watch_streamer_id", "")
         self.monitor_engine.request_manual_stop_record(streamer_id)
         self.storage.delete_streamer(streamer_id)
         self.streamers = [s for s in self.streamers if s.id != streamer_id]

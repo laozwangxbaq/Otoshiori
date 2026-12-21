@@ -1739,3 +1739,75 @@ class VectorIconButton(QPushButton):
             p.drawLine(QPointF(cx + 1.5, cy - 0.8), QPointF(cx + 1.5, cy + 3.4))
 
         p.end()
+
+
+class StarWatchButton(QPushButton):
+    """Compact star icon button for exclusive auto-open live page ('监控挂机'): blue when ON, gray when OFF."""
+
+    def __init__(
+        self,
+        active: bool = False,
+        size: int = 28,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._active = active
+        self.setFixedSize(size, size)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        theme_mgr.theme_changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, _t: str) -> None:
+        self.update()
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def set_active(self, active: bool) -> None:
+        if active != self._active:
+            self._active = active
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        c = theme_mgr.colors
+        hovered = self.underMouse()
+        pressed = self.isDown()
+
+        if hovered or pressed:
+            p.setBrush(
+                QColor(c["icon_hover_bg"] if hovered else c["icon_press_bg"])
+            )
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(
+                QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0), 8.0, 8.0
+            )
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0 + 0.4
+        r_outer = 6.9
+        r_inner = 3.0
+        star = QPainterPath()
+        for i in range(10):
+            angle = -math.pi / 2.0 + i * (math.pi / 5.0)
+            r = r_outer if i % 2 == 0 else r_inner
+            pt = QPointF(cx + r * math.cos(angle), cy + r * math.sin(angle))
+            if i == 0:
+                star.moveTo(pt)
+            else:
+                star.lineTo(pt)
+        star.closeSubpath()
+
+        if self._active:
+            blue = QColor("#4A9EFF" if theme_mgr.is_dark else "#2B7CE9")
+            p.setPen(QPen(blue, 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(blue)
+        else:
+            gray = QColor(c["text_secondary"] if hovered else c["text_muted"])
+            p.setPen(QPen(gray, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+
+        p.drawPath(star)
+        p.end()
