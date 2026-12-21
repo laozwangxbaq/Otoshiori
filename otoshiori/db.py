@@ -18,6 +18,7 @@ from .browser_scanner import (
 from .models import (
     DATA_DIR,
     AppSettings,
+    LiveSessionRecord,
     RecordingRecord,
     Streamer,
     norm_abs_win_path,
@@ -100,6 +101,17 @@ class StorageManager:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS live_sessions (
+                    room_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    start_time INTEGER NOT NULL DEFAULT 0,
+                    finish_time INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_live_sessions_user
+                    ON live_sessions(username, start_time DESC);
                 """
             )
 
@@ -111,6 +123,9 @@ class StorageManager:
                 ("obs_profile", "TEXT NOT NULL DEFAULT ''"),
                 ("group_name", "TEXT NOT NULL DEFAULT ''"),
                 ("custom_save_dir", "TEXT NOT NULL DEFAULT ''"),
+                ("last_room_id", "TEXT NOT NULL DEFAULT ''"),
+                ("last_start_time", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_finish_time", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in s_cols:
                     conn.execute(
@@ -364,6 +379,9 @@ class StorageManager:
                     avatar_color=r["avatar_color"],
                     avatar_path=norm_abs_win_path(av_p) if av_p else "",
                     created_at=float(r["created_at"]),
+                    last_room_id=str(r["last_room_id"]) if "last_room_id" in keys else "",
+                    last_start_time=int(r["last_start_time"] or 0) if "last_start_time" in keys else 0,
+                    last_finish_time=int(r["last_finish_time"] or 0) if "last_finish_time" in keys else 0,
                 )
             )
         return result
@@ -382,8 +400,9 @@ class StorageManager:
                     id, username, nickname, nickname_custom, mode,
                     obs_profile, group_name, custom_save_dir,
                     monitor_enabled, auto_record, is_pinned,
-                    avatar_color, avatar_path, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    avatar_color, avatar_path, created_at,
+                    last_room_id, last_start_time, last_finish_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     username=excluded.username,
                     nickname=excluded.nickname,
@@ -396,7 +415,10 @@ class StorageManager:
                     auto_record=excluded.auto_record,
                     is_pinned=excluded.is_pinned,
                     avatar_color=excluded.avatar_color,
-                    avatar_path=excluded.avatar_path
+                    avatar_path=excluded.avatar_path,
+                    last_room_id=CASE WHEN excluded.last_room_id != '' THEN excluded.last_room_id ELSE streamers.last_room_id END,
+                    last_start_time=CASE WHEN excluded.last_start_time > 0 THEN excluded.last_start_time ELSE streamers.last_start_time END,
+                    last_finish_time=CASE WHEN excluded.last_finish_time > 0 THEN excluded.last_finish_time ELSE streamers.last_finish_time END
                 """,
                 (
                     s.id,
@@ -413,8 +435,101 @@ class StorageManager:
                     s.avatar_color,
                     s.avatar_path,
                     s.created_at,
+                    s.last_room_id,
+                    int(s.last_start_time or 0),
+                    int(s.last_finish_time or 0),
                 ),
             )
+
+    def update_streamer_last_live(
+        self,
+        streamer_id: str,
+        last_room_id: str = "",
+        last_start_time: int = 0,
+        last_finish_time: int = 0,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE streamers
+                SET last_room_id = CASE WHEN ? != '' THEN ? ELSE last_room_id END,
+                    last_start_time = CASE WHEN ? > 0 THEN ? ELSE last_start_time END,
+                    last_finish_time = CASE WHEN ? > 0 THEN ? ELSE last_finish_time END
+                WHERE id = ?
+                """,
+                (
+                    last_room_id,
+                    last_room_id,
+                    int(last_start_time or 0),
+                    int(last_start_time or 0),
+                    int(last_finish_time or 0),
+                    int(last_finish_time or 0),
+                    streamer_id,
+                ),
+            )
+
+    def upsert_live_session(
+        self,
+        room_id: str,
+        username: str,
+        start_time: int = 0,
+        finish_time: int = 0,
+        title: str = "",
+    ) -> None:
+        rid = str(room_id or "").strip()
+        uname = str(username or "").lstrip("@").strip().lower()
+        if not rid or not uname or (int(start_time or 0) <= 0 and int(finish_time or 0) <= 0):
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_sessions (room_id, username, start_time, finish_time, title, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    username = excluded.username,
+                    start_time = CASE WHEN excluded.start_time > 0 THEN excluded.start_time ELSE live_sessions.start_time END,
+                    finish_time = CASE WHEN excluded.finish_time > 0 THEN excluded.finish_time ELSE live_sessions.finish_time END,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE live_sessions.title END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rid,
+                    uname,
+                    int(start_time or 0),
+                    int(finish_time or 0),
+                    str(title or "").strip(),
+                    time.time(),
+                ),
+            )
+
+    def load_live_sessions(
+        self, username: str, limit: int = 50
+    ) -> list[LiveSessionRecord]:
+        uname = str(username or "").lstrip("@").strip().lower()
+        if not uname:
+            return []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT room_id, username, start_time, finish_time, title, updated_at
+                FROM live_sessions
+                WHERE username = ?
+                ORDER BY COALESCE(NULLIF(start_time, 0), finish_time) DESC
+                LIMIT ?
+                """,
+                (uname, int(limit)),
+            ).fetchall()
+        return [
+            LiveSessionRecord(
+                room_id=str(r["room_id"]),
+                username=str(r["username"]),
+                start_time=int(r["start_time"] or 0),
+                finish_time=int(r["finish_time"] or 0),
+                title=str(r["title"] or ""),
+                updated_at=float(r["updated_at"] or 0.0),
+            )
+            for r in rows
+        ]
 
     def delete_streamer(self, streamer_id: str) -> None:
         with self._lock, self._connect() as conn:

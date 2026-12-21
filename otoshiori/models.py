@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -314,6 +315,37 @@ def format_duration_hms(seconds: int) -> str:
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
+def format_live_timestamp_mdhm(unix_ts: int, lang: str = "zh") -> str:
+    """Format Unix timestamp as `XX月XX日XX时XX分` (zh) or `XX月XX日XX時XX分` (ja)."""
+    if not unix_ts or unix_ts <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(int(unix_ts))
+        if lang == "ja":
+            return f"{dt.month:02d}月{dt.day:02d}日{dt.hour:02d}時{dt.minute:02d}分"
+        return f"{dt.month:02d}月{dt.day:02d}日{dt.hour:02d}时{dt.minute:02d}分"
+    except Exception:
+        return ""
+
+
+@dataclass
+class LiveSessionRecord:
+    """Single historical or ongoing TikTok live session (start_time -> finish_time)."""
+
+    room_id: str
+    username: str
+    start_time: int = 0
+    finish_time: int = 0
+    title: str = ""
+    updated_at: float = field(default_factory=time.time)
+
+    @property
+    def duration_seconds(self) -> int:
+        if self.start_time > 0 and self.finish_time > self.start_time:
+            return int(self.finish_time - self.start_time)
+        return 0
+
+
 @dataclass
 class Streamer:
     id: str
@@ -336,6 +368,9 @@ class Streamer:
     live_create_time: int = 0
     live_clock_offset: int = 0
     live_detected_mono: float | None = None
+    last_room_id: str = ""
+    last_start_time: int = 0
+    last_finish_time: int = 0
     pre_prepare_status: str = "status_offline"
     elapsed_base: int = 0
     recording_started_at: float | None = None

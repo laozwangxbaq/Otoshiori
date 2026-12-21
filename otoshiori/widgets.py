@@ -1604,7 +1604,7 @@ class CardRecordButton(QPushButton):
 
 
 class VectorIconButton(QPushButton):
-    """Clean custom-painted icon button ('gear' | 'more' | 'folder' | 'refresh' | 'trash')."""
+    """Clean custom-painted icon button ('gear' | 'more' | 'folder' | 'clock' | 'refresh' | 'trash')."""
 
     def __init__(
         self,
@@ -1698,6 +1698,18 @@ class VectorIconButton(QPushButton):
             path.lineTo(x0, y0 + 11.2)
             path.closeSubpath()
             p.drawPath(path)
+
+        elif self._kind == "clock":
+            pen = QPen(fg, 1.38)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            r = 6.2
+            p.drawEllipse(QPointF(cx, cy), r, r)
+            # Clock hands (12 o'clock -> center -> ~4 o'clock)
+            p.drawLine(QPointF(cx, cy), QPointF(cx, cy - 3.6))
+            p.drawLine(QPointF(cx, cy), QPointF(cx + 2.8, cy + 1.6))
 
         elif self._kind == "refresh":
             pen = QPen(fg, 1.5)

@@ -229,6 +229,10 @@ class TikTokProbeResult:
     create_time: int = 0            # Live session start Unix timestamp (seconds)
     server_now: int = 0             # TikTok server Unix timestamp (seconds)
     stream_url: str = ""            # Pre-extracted direct HTTP FLV/HLS URL when live
+    last_room_id: str = ""          # Most recent room_id (even when offline)
+    last_start_time: int = 0        # Most recent stream start Unix timestamp (seconds)
+    last_finish_time: int = 0       # Most recent stream finish Unix timestamp (seconds)
+    last_room_title: str = ""       # Most recent room title
     not_found: bool = False
     error: str = ""
     retry_after: float = 0.0        # Suggested delay (seconds) when paced/rate-limited
@@ -423,6 +427,10 @@ class TikTokHttpClient:
                 or r_data.get("startTime")
                 or r_data.get("createTime")
             )
+            ft = _normalize_unix_seconds(
+                r_data.get("finish_time")
+                or r_data.get("finishTime")
+            )
             title = r_data.get("title")
             room_title = (
                 html_lib.unescape(title).strip()
@@ -453,11 +461,16 @@ class TikTokHttpClient:
                     r_data, prefer_video=prefer_video
                 )
 
+            rid_clean = str(room_id).strip()
             return {
                 "probe_status": probe_status,
-                "room_id": str(room_id).strip() if probe_status != "offline" else "",
+                "room_id": rid_clean if probe_status != "offline" else "",
                 "room_title": room_title if probe_status != "offline" else "",
                 "create_time": ct if probe_status != "offline" else 0,
+                "last_room_id": rid_clean,
+                "last_start_time": ct,
+                "last_finish_time": ft if probe_status == "offline" else 0,
+                "last_room_title": room_title,
                 "server_now": server_now,
                 "display_name": display_name,
                 "avatar_url": avatar_url,
@@ -779,6 +792,10 @@ class TikTokHttpClient:
                 probe_status="offline",
                 display_name=result.display_name or wc["display_name"],
                 avatar_url=result.avatar_url or wc["avatar_url"],
+                last_room_id=wc.get("last_room_id", ""),
+                last_start_time=wc.get("last_start_time", 0),
+                last_finish_time=wc.get("last_finish_time", 0),
+                last_room_title=wc.get("last_room_title", ""),
                 server_now=wc["server_now"] or result.server_now,
             )
         if wc["create_time"] > 0:
@@ -804,6 +821,8 @@ class TikTokHttpClient:
         known_room_id: str = "",
         prefer_video: bool = True,
         is_priority: bool = False,
+        fetch_offline_history: bool = False,
+        known_last_room_id: str = "",
     ) -> TikTokProbeResult:
         username = extract_tiktok_username(raw_username)
         if not username:
@@ -815,6 +834,7 @@ class TikTokHttpClient:
             # Tier 0: Direct webcast/room/info when we already know an active room_id
             # (zero WAF, zero 403 rate-limit, exact create_time + server_now + stream_url)
             wc_confirmed_ended = False
+            ended_wc_info: dict | None = None
             if _is_valid_room_id(known_room_id):
                 wc_info = await self.fetch_webcast_room_info(
                     known_room_id,
@@ -833,10 +853,15 @@ class TikTokHttpClient:
                             room_id=wc_info["room_id"],
                             room_title=wc_info["room_title"],
                             create_time=wc_info["create_time"],
+                            last_room_id=wc_info["room_id"],
+                            last_start_time=wc_info["create_time"],
+                            last_finish_time=0,
+                            last_room_title=wc_info["room_title"],
                             server_now=wc_info["server_now"],
                             stream_url=wc_info["stream_url"],
                         )
                     wc_confirmed_ended = True
+                    ended_wc_info = wc_info
 
             # Tier 1: ~2 KB JSON room endpoint
             api_parsed = await self._probe_via_api_live_room(
@@ -850,6 +875,44 @@ class TikTokHttpClient:
                 status, active_rid = await self._resolve_dual_fallback_status(
                     api_parsed, proxy
                 )
+                cand_last_rid = str(
+                    api_parsed.get("user_room_id")
+                    or api_parsed.get("live_room_id")
+                    or ""
+                ).strip()
+                last_rid = active_rid if status != "offline" else cand_last_rid
+                last_st = int(api_parsed.get("create_time") or 0)
+                last_ft = 0
+                last_title = str(api_parsed.get("room_title") or "")
+
+                if status == "offline":
+                    # Reuse ended_wc_info if same room_id; otherwise query webcast/room/info
+                    # ONLY when startup sync requested OR a brand-new room_id appeared
+                    if (
+                        ended_wc_info is not None
+                        and ended_wc_info.get("last_room_id")
+                        and (not last_rid or ended_wc_info.get("last_room_id") == last_rid)
+                    ):
+                        last_rid = ended_wc_info["last_room_id"]
+                        last_st = ended_wc_info.get("last_start_time") or last_st
+                        last_ft = ended_wc_info.get("last_finish_time") or 0
+                        last_title = ended_wc_info.get("last_room_title") or last_title
+                    elif _is_valid_room_id(last_rid) and (
+                        fetch_offline_history
+                        or (known_last_room_id and last_rid != known_last_room_id)
+                        or (not known_last_room_id)
+                    ):
+                        wc_off = await self.fetch_webcast_room_info(
+                            last_rid,
+                            proxy=proxy,
+                            prefer_video=False,
+                            total_timeout=6.0,
+                        )
+                        if wc_off is not None:
+                            last_st = wc_off.get("last_start_time") or last_st
+                            last_ft = wc_off.get("last_finish_time") or 0
+                            last_title = wc_off.get("last_room_title") or last_title
+
                 res = TikTokProbeResult(
                     ok=True,
                     username=username,
@@ -859,6 +922,10 @@ class TikTokHttpClient:
                     room_id=active_rid,
                     room_title=api_parsed["room_title"] if status != "offline" else "",
                     create_time=api_parsed["create_time"] if status != "offline" else 0,
+                    last_room_id=last_rid,
+                    last_start_time=last_st,
+                    last_finish_time=last_ft,
+                    last_room_title=last_title,
                     server_now=api_parsed.get("server_now", 0),
                     stream_url=api_parsed.get("stream_url", "") if status != "offline" else "",
                 )
@@ -870,7 +937,13 @@ class TikTokHttpClient:
                 # If webcast already confirmed the previous room ended, don't stay stuck in live
                 if wc_confirmed_ended:
                     return TikTokProbeResult(
-                        ok=True, username=username, probe_status="offline"
+                        ok=True,
+                        username=username,
+                        probe_status="offline",
+                        last_room_id=(ended_wc_info or {}).get("last_room_id", ""),
+                        last_start_time=(ended_wc_info or {}).get("last_start_time", 0),
+                        last_finish_time=(ended_wc_info or {}).get("last_finish_time", 0),
+                        last_room_title=(ended_wc_info or {}).get("last_room_title", ""),
                     )
                 fallback_nick = ""
                 if need_profile_meta:
@@ -1113,6 +1186,90 @@ class TikTokHttpClient:
             return TikTokProbeResult(
                 ok=False, username=username, error=type(exc).__name__
             )
+
+    async def fetch_recent_live_info(
+        self,
+        raw_username: str,
+        configured_proxy: str = "",
+        known_room_id: str = "",
+    ) -> dict:
+        """
+        Real-time lookup of a streamer's latest live session (start_time, finish_time,
+        live status, title, room_id) invoked each time the user clicks the clock icon.
+        """
+        username = extract_tiktok_username(raw_username)
+        if not username:
+            return {"ok": False, "error": "empty_username"}
+        proxy = resolve_proxy_url(configured_proxy)
+        try:
+            api_parsed = await self._probe_via_api_live_room(
+                username,
+                proxy,
+                total_timeout=7.0,
+                retries=2,
+                prefer_video=False,
+                is_priority=True,
+            )
+            rid = ""
+            is_live = False
+            start_time = 0
+            finish_time = 0
+            title = ""
+            display_name = ""
+            avatar_url = ""
+
+            if api_parsed and api_parsed.get("found_payload"):
+                display_name = api_parsed.get("display_name", "")
+                avatar_url = api_parsed.get("avatar_url", "")
+                title = api_parsed.get("room_title", "")
+                start_time = int(api_parsed.get("create_time") or 0)
+                rid = str(
+                    api_parsed.get("user_room_id")
+                    or api_parsed.get("live_room_id")
+                    or ""
+                ).strip()
+                l_code = api_parsed.get("live_status_code")
+                u_code = api_parsed.get("user_status_code")
+                is_live = (l_code in (2, 3)) or (l_code is None and u_code in (2, 3))
+            elif _is_valid_room_id(known_room_id):
+                rid = str(known_room_id).strip()
+            else:
+                err_code = (
+                    "rate_limited"
+                    if (api_parsed and api_parsed.get("rate_limited"))
+                    else "fetch_failed"
+                )
+                return {"ok": False, "error": err_code}
+
+            if _is_valid_room_id(rid):
+                wc = await self.fetch_webcast_room_info(
+                    rid, proxy=proxy, prefer_video=False, total_timeout=6.5
+                )
+                if wc is not None:
+                    is_live = wc["probe_status"] in ("live", "away")
+                    start_time = wc.get("last_start_time") or start_time
+                    finish_time = (
+                        0 if is_live else (wc.get("last_finish_time") or finish_time)
+                    )
+                    title = wc.get("last_room_title") or title
+                    display_name = display_name or wc.get("display_name", "")
+                    avatar_url = avatar_url or wc.get("avatar_url", "")
+
+            return {
+                "ok": True,
+                "username": username,
+                "is_live": is_live,
+                "room_id": rid if _is_valid_room_id(rid) else "",
+                "start_time": int(start_time or 0),
+                "finish_time": int(finish_time or 0),
+                "title": title,
+                "display_name": display_name,
+                "avatar_url": avatar_url,
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return {"ok": False, "error": type(exc).__name__}
 
     async def download_and_cache_avatar(
         self, username: str, avatar_url: str, configured_proxy: str = ""

@@ -33,6 +33,10 @@ class MonitorEngine(QObject):
     profile_fetched = Signal(str, str, str)
     # (streamer_id, new_status_key, room_title, room_id, create_time)
     status_updated = Signal(str, str, str, str, int)
+    # (streamer_id, room_id, start_time, finish_time, room_title)
+    last_live_updated = Signal(str, str, int, int, str)
+    # (streamer_id, result_dict) — emitted on real-time clock button lookup
+    live_history_fetched = Signal(str, dict)
     # (streamer_id, room_title, extra_i18n_note_key)
     streamer_went_live = Signal(str, str, str)
     # (RecordingRecord)
@@ -64,6 +68,8 @@ class MonitorEngine(QObject):
         self._poll_sem: asyncio.Semaphore | None = None
         self._in_flight_polls: set[str] = set()
         self._poll_tasks: set[asyncio.Task] = set()
+        self._initial_history_synced: set[str] = set()
+        self._history_lookup_queue: list[str] = []
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -174,6 +180,9 @@ class MonitorEngine(QObject):
                     live_create_time=keep_ct,
                     live_clock_offset=keep_off,
                     live_detected_mono=keep_mono,
+                    last_room_id=s.last_room_id or (prev.last_room_id if prev else ""),
+                    last_start_time=s.last_start_time or (prev.last_start_time if prev else 0),
+                    last_finish_time=s.last_finish_time or (prev.last_finish_time if prev else 0),
                     pre_prepare_status=pre_st,
                 )
                 if s.id not in self._fsms:
@@ -229,6 +238,13 @@ class MonitorEngine(QObject):
         with self._lock:
             self._force_obs_probe = True
             self._next_obs_probe_at = 0.0
+        self.request_wake()
+
+    def request_live_history_lookup(self, streamer_id: str) -> None:
+        """Trigger a real-time TikTok lookup for a streamer's recent live start/finish times."""
+        with self._lock:
+            if streamer_id not in self._history_lookup_queue:
+                self._history_lookup_queue.append(streamer_id)
         self.request_wake()
 
     def _set_conn_state(self, state: str) -> None:
@@ -312,6 +328,38 @@ class MonitorEngine(QObject):
                 self._in_flight_polls.discard(sid)
             self.request_wake()
 
+    async def _run_history_lookup_task(
+        self, client: TikTokHttpClient, streamer_id: str
+    ) -> None:
+        with self._lock:
+            snap = self._snapshots.get(streamer_id)
+        if snap is None:
+            return
+        known_rid = snap.room_id or snap.last_room_id
+        info = await client.fetch_recent_live_info(
+            snap.username,
+            configured_proxy=self._settings.proxy_url,
+            known_room_id=known_rid,
+        )
+        if info.get("ok") and info.get("room_id"):
+            rid = str(info["room_id"])
+            st = int(info.get("start_time") or 0)
+            ft = int(info.get("finish_time") or 0)
+            ti = str(info.get("title") or "")
+            with self._lock:
+                cur = self._snapshots.get(streamer_id)
+                if cur is not None:
+                    if rid:
+                        cur.last_room_id = rid
+                    if st > 0:
+                        cur.last_start_time = st
+                    if ft > 0:
+                        cur.last_finish_time = ft
+                    self._initial_history_synced.add(streamer_id)
+            if st > 0 or ft > 0:
+                self.last_live_updated.emit(streamer_id, rid, st, ft, ti)
+        self.live_history_fetched.emit(streamer_id, info)
+
     async def _async_main(self) -> None:
         self._wake_event = asyncio.Event()
         # Run 1 background poll at a time (non-blocking task) so proxy/Akamai
@@ -335,10 +383,18 @@ class MonitorEngine(QObject):
                         self._starting_ids.discard(done_sid)
                 self._poll_tasks = {t for t in self._poll_tasks if not t.done()}
 
-                # 0. Process queued manual start/stop recording commands (non-blocking start tasks!)
+                # 0. Process queued manual start/stop recording commands & real-time history lookups
                 with self._lock:
                     cmds = list(self._manual_cmd_queue)
                     self._manual_cmd_queue.clear()
+                    hist_ids = list(self._history_lookup_queue)
+                    self._history_lookup_queue.clear()
+
+                for h_sid in hist_ids:
+                    t_hist = asyncio.create_task(
+                        self._run_history_lookup_task(client, h_sid)
+                    )
+                    self._poll_tasks.add(t_hist)
 
                 for action, sid, extra in cmds:
                     if action == "start":
@@ -867,6 +923,9 @@ class MonitorEngine(QObject):
             "status_away",
             "status_recording",
         )
+        with self._lock:
+            need_startup_hist = sid not in self._initial_history_synced
+            known_last_rid = snap.last_room_id
         res: TikTokProbeResult = await client.probe_streamer(
             snap.username,
             configured_proxy=proxy,
@@ -875,6 +934,8 @@ class MonitorEngine(QObject):
             known_room_id=snap.room_id if prefer_live else "",
             prefer_video=(snap.mode == "mode_local_mp4"),
             is_priority=is_priority,
+            fetch_offline_history=need_startup_hist,
+            known_last_room_id=known_last_rid,
         )
         now = time.monotonic()
 
@@ -926,6 +987,31 @@ class MonitorEngine(QObject):
             )
         if res.display_name or avatar_path:
             self.profile_fetched.emit(sid, res.display_name, avatar_path)
+
+        # Record & emit last live session timestamps (startup sync, live start, or stream end)
+        emit_last_live: tuple[str, str, int, int, str] | None = None
+        with self._lock:
+            self._initial_history_synced.add(sid)
+            live_snap_h = self._snapshots.get(sid)
+            if live_snap_h is not None:
+                l_rid = res.last_room_id or res.room_id
+                l_st = res.last_start_time or res.create_time
+                l_ft = res.last_finish_time
+                l_ti = res.last_room_title or res.room_title
+                changed_last = False
+                if l_rid and l_rid != live_snap_h.last_room_id:
+                    live_snap_h.last_room_id = l_rid
+                    changed_last = True
+                if l_st > 0 and l_st != live_snap_h.last_start_time:
+                    live_snap_h.last_start_time = l_st
+                    changed_last = True
+                if l_ft > 0 and l_ft != live_snap_h.last_finish_time:
+                    live_snap_h.last_finish_time = l_ft
+                    changed_last = True
+                if l_rid and (l_st > 0 or l_ft > 0) and (changed_last or need_startup_hist):
+                    emit_last_live = (sid, l_rid, l_st, l_ft, l_ti)
+        if emit_last_live is not None:
+            self.last_live_updated.emit(*emit_last_live)
 
         prev_status = snap.status
         transition = FSMTransition(new_status=prev_status)

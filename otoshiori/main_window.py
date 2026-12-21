@@ -47,11 +47,14 @@ from .dialogs import (
 )
 from .floating_widget import DesktopFloatingWidget
 from .i18n import i18n
+from .live_history_panel import LiveHistoryOverlayPanel
 from .models import (
     AVATAR_PALETTE,
+    LiveSessionRecord,
     RecordingRecord,
     Streamer,
     extract_tiktok_username,
+    format_live_timestamp_mdhm,
     normalize_mode_key,
     open_directory_in_explorer,
     open_record_location_in_explorer,
@@ -152,6 +155,7 @@ class StreamerCardWidget(QFrame):
 
     open_live_requested = Signal(str)
     open_folder_requested = Signal(str)
+    live_history_requested = Signal(str)
     pin_toggle_requested = Signal(str)
     group_assign_requested = Signal(str, str)
     new_group_for_streamer_requested = Signal(str)
@@ -227,6 +231,14 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.status_pill)
 
+        # Inline borderless last-offline time text right after `未开播` pill
+        self.lbl_last_offline = QLabel()
+        self.lbl_last_offline.setStyleSheet(
+            f"font-size: 11.5px; color: {theme_mgr.c('text_muted')}; "
+            "background: transparent; border: none;"
+        )
+        row.addWidget(self.lbl_last_offline)
+
         row.addStretch(1)
 
         # 4. Recording Mode Selector (OBS / 本地 MP3 / 本地 MP4) + conditional OBS Profile selector
@@ -267,7 +279,7 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.btn_record)
 
-        # 7. Dedicated Open Streamer Recording Folder icon button + '⋯' menu button
+        # 7. Dedicated Open Streamer Recording Folder + Recent Live History Clock + '⋯' menu button
         self.btn_folder = VectorIconButton("folder", size=30, framed=False)
         self.btn_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_folder.clicked.connect(
@@ -275,10 +287,22 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.btn_folder)
 
+        self.btn_history = VectorIconButton("clock", size=30, framed=False)
+        self.btn_history.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_history.setToolTip(i18n.t("live_history_tip"))
+        self.btn_history.clicked.connect(
+            lambda: self.live_history_requested.emit(self.streamer.id)
+        )
+        row.addWidget(self.btn_history)
+
         self.btn_more = VectorIconButton("more", size=30, framed=False)
         self.btn_more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_more.clicked.connect(self._open_more_menu)
         row.addWidget(self.btn_more)
+
+        i18n.language_changed.connect(self._refresh_last_offline_label)
+        theme_mgr.theme_changed.connect(self._refresh_last_offline_label)
+        self._refresh_last_offline_label()
 
     def enterEvent(self, event) -> None:
         self.btn_pin.update()
@@ -309,6 +333,24 @@ class StreamerCardWidget(QFrame):
             s.formatted_live_elapsed,
         )
 
+    def _refresh_last_offline_label(self, *_args) -> None:
+        s = self.streamer
+        self.btn_history.setToolTip(i18n.t("live_history_tip"))
+        self.lbl_last_offline.setStyleSheet(
+            f"font-size: 11.5px; color: {theme_mgr.c('text_muted')}; "
+            "background: transparent; border: none;"
+        )
+        if s.status == "status_offline" and s.last_finish_time > 0:
+            ts_str = format_live_timestamp_mdhm(s.last_finish_time, i18n.lang)
+            if ts_str:
+                self.lbl_last_offline.setText(
+                    i18n.t("last_offline_inline").format(time=ts_str)
+                )
+                self.lbl_last_offline.setVisible(True)
+                return
+        self.lbl_last_offline.setText("")
+        self.lbl_last_offline.setVisible(False)
+
     def refresh_from_model(
         self,
         obs_profiles: list[str] | None = None,
@@ -320,6 +362,7 @@ class StreamerCardWidget(QFrame):
         self.btn_pin.set_pinned(s.is_pinned)
         self.lbl_handle.setText(s.display_handle)
         self.refresh_clocks_only()
+        self._refresh_last_offline_label()
         self.mode_selector.set_mode(s.mode)
         self.obs_prof_selector.setVisible(s.mode == "mode_obs")
         if obs_profiles is not None:
@@ -358,15 +401,10 @@ class StreamerCardWidget(QFrame):
     def _exec_menu(self, global_pos: QPoint, align_right: bool = False) -> None:
         menu = QMenu(self)
 
-        # 1. Open Live Room & Open Streamer Archive Folder
+        # 1. Open Live Room
         act_open = menu.addAction(i18n.t("action_open_live"))
         act_open.triggered.connect(
             lambda: self.open_live_requested.emit(self.streamer.id)
-        )
-
-        act_dir = menu.addAction(i18n.t("action_open_dir"))
-        act_dir.triggered.connect(
-            lambda: self.open_folder_requested.emit(self.streamer.id)
         )
 
         # 2. Pin / Unpin & Group Assignment Submenu
@@ -396,16 +434,9 @@ class StreamerCardWidget(QFrame):
             lambda: self.new_group_for_streamer_requested.emit(self.streamer.id)
         )
 
-        # 3. Immediate Live Check (manual record is now exposed directly on the card surface)
-        menu.addSeparator()
-        act_refresh = menu.addAction(i18n.t("action_refresh"))
-        act_refresh.triggered.connect(
-            lambda: self.refresh_requested.emit(self.streamer.id)
-        )
-
         menu.addSeparator()
 
-        # 4. Edit & Delete
+        # 3. Edit & Delete
         act_edit = menu.addAction(i18n.t("action_edit"))
         act_edit.triggered.connect(
             lambda: self.edit_requested.emit(self.streamer.id)
@@ -651,6 +682,10 @@ class MainWindow(QMainWindow):
         )
         self.monitor_engine.profile_fetched.connect(self._on_profile_fetched)
         self.monitor_engine.status_updated.connect(self._on_status_updated)
+        self.monitor_engine.last_live_updated.connect(self._on_last_live_updated)
+        self.monitor_engine.live_history_fetched.connect(
+            self._on_live_history_fetched
+        )
         self.monitor_engine.streamer_went_live.connect(
             self._on_streamer_went_live
         )
@@ -668,6 +703,7 @@ class MainWindow(QMainWindow):
         self._speed_timer.timeout.connect(self._tick_net_speed)
 
         self._build_ui()
+        self.live_history_panel = LiveHistoryOverlayPanel(self)
         self._setup_tray()
         self._apply_sort_and_rebuild_cards()
         self._rebuild_history_cards()
@@ -708,6 +744,11 @@ class MainWindow(QMainWindow):
         self._speed_timer.stop()
         self._speed_sampler.reset()
         super().hideEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if hasattr(self, "live_history_panel") and self.live_history_panel is not None:
+            self.live_history_panel.clamp_to_parent()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -1016,6 +1057,7 @@ class MainWindow(QMainWindow):
             )
             card.open_live_requested.connect(self._on_open_live_page)
             card.open_folder_requested.connect(self._on_open_streamer_folder)
+            card.live_history_requested.connect(self._on_open_live_history)
             card.pin_toggle_requested.connect(self._on_toggle_pin)
             card.group_assign_requested.connect(self._assign_streamer_group)
             card.new_group_for_streamer_requested.connect(
@@ -1216,6 +1258,77 @@ class MainWindow(QMainWindow):
                 card.refresh_from_model()
             self._sync_ui_timers()
             self.mini_window.refresh_snapshot()
+
+    def _on_last_live_updated(
+        self,
+        streamer_id: str,
+        room_id: str,
+        start_time: int,
+        finish_time: int,
+        room_title: str,
+    ) -> None:
+        s = self._find_streamer(streamer_id)
+        if s is None:
+            return
+        if room_id:
+            s.last_room_id = room_id
+        if start_time > 0:
+            s.last_start_time = start_time
+        if finish_time > 0:
+            s.last_finish_time = finish_time
+        self.storage.update_streamer_last_live(
+            s.id,
+            last_room_id=s.last_room_id,
+            last_start_time=s.last_start_time,
+            last_finish_time=s.last_finish_time,
+        )
+        if room_id and (start_time > 0 or finish_time > 0):
+            self.storage.upsert_live_session(
+                room_id=room_id,
+                username=s.username,
+                start_time=start_time,
+                finish_time=finish_time,
+                title=room_title,
+            )
+        card = self._card_widgets.get(s.id)
+        if card is not None:
+            card._refresh_last_offline_label()
+
+    def _collect_streamer_sessions(self, s: Streamer) -> list[LiveSessionRecord]:
+        sessions = self.storage.load_live_sessions(s.username, limit=50)
+        if not sessions and (s.last_start_time > 0 or s.last_finish_time > 0):
+            sessions = [
+                LiveSessionRecord(
+                    room_id=s.last_room_id or "latest",
+                    username=s.username,
+                    start_time=s.last_start_time,
+                    finish_time=s.last_finish_time,
+                    title=s.room_title,
+                )
+            ]
+        return sessions
+
+    def _on_open_live_history(self, streamer_id: str) -> None:
+        s = self._find_streamer(streamer_id)
+        if s is None:
+            return
+        sessions = self._collect_streamer_sessions(s)
+        self.live_history_panel.open_for_streamer(s, sessions, loading=True)
+        self.monitor_engine.sync_streamers(self.streamers)
+        self.monitor_engine.request_live_history_lookup(streamer_id)
+
+    def _on_live_history_fetched(self, streamer_id: str, info: dict) -> None:
+        s = self._find_streamer(streamer_id)
+        if s is None:
+            return
+        err_note = ""
+        if not info.get("ok"):
+            err_note = i18n.t("live_history_fetch_failed")
+        sessions = self._collect_streamer_sessions(s)
+        if self.live_history_panel.current_streamer_id == streamer_id:
+            self.live_history_panel.update_sessions(
+                s, sessions, loading=False, error_note=err_note
+            )
 
     def _on_streamer_went_live(
         self, streamer_id: str, room_title: str, extra_note_key: str
