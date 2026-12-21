@@ -183,8 +183,8 @@ class StreamerCardWidget(QFrame):
         self.customContextMenuRequested.connect(self._show_context_menu_at)
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(18, 14, 14, 14)
-        row.setSpacing(10)
+        row.setContentsMargins(16, 14, 14, 14)
+        row.setSpacing(8)
 
         # 1. Avatar
         self.avatar = AvatarBadge(
@@ -219,7 +219,8 @@ class StreamerCardWidget(QFrame):
         id_col.addWidget(self.lbl_handle)
 
         id_wrap = QWidget()
-        id_wrap.setMinimumWidth(140)
+        id_wrap.setMinimumWidth(118)
+        id_wrap.setMaximumWidth(155)
         id_wrap.setLayout(id_col)
         row.addWidget(id_wrap)
 
@@ -234,7 +235,7 @@ class StreamerCardWidget(QFrame):
         # Inline borderless last-offline time text right after `未开播` pill
         self.lbl_last_offline = QLabel()
         self.lbl_last_offline.setStyleSheet(
-            f"font-size: 11.5px; color: {theme_mgr.c('text_muted')}; "
+            f"font-size: 11px; color: {theme_mgr.c('text_muted')}; "
             "background: transparent; border: none;"
         )
         row.addWidget(self.lbl_last_offline)
@@ -280,14 +281,14 @@ class StreamerCardWidget(QFrame):
         row.addWidget(self.btn_record)
 
         # 7. Dedicated Open Streamer Recording Folder + Recent Live History Clock + '⋯' menu button
-        self.btn_folder = VectorIconButton("folder", size=30, framed=False)
+        self.btn_folder = VectorIconButton("folder", size=28, framed=False)
         self.btn_folder.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_folder.clicked.connect(
             lambda: self.open_folder_requested.emit(self.streamer.id)
         )
         row.addWidget(self.btn_folder)
 
-        self.btn_history = VectorIconButton("clock", size=30, framed=False)
+        self.btn_history = VectorIconButton("clock", size=28, framed=False)
         self.btn_history.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_history.setToolTip(i18n.t("live_history_tip"))
         self.btn_history.clicked.connect(
@@ -295,7 +296,7 @@ class StreamerCardWidget(QFrame):
         )
         row.addWidget(self.btn_history)
 
-        self.btn_more = VectorIconButton("more", size=30, framed=False)
+        self.btn_more = VectorIconButton("more", size=28, framed=False)
         self.btn_more.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_more.clicked.connect(self._open_more_menu)
         row.addWidget(self.btn_more)
@@ -337,7 +338,7 @@ class StreamerCardWidget(QFrame):
         s = self.streamer
         self.btn_history.setToolTip(i18n.t("live_history_tip"))
         self.lbl_last_offline.setStyleSheet(
-            f"font-size: 11.5px; color: {theme_mgr.c('text_muted')}; "
+            f"font-size: 11px; color: {theme_mgr.c('text_muted')}; "
             "background: transparent; border: none;"
         )
         if s.status == "status_offline" and s.last_finish_time > 0:
@@ -655,8 +656,8 @@ class MainWindow(QMainWindow):
 
         self.app_icon = create_app_icon()
         self.setWindowIcon(self.app_icon)
-        self.resize(1160, 660)
-        self.setMinimumSize(980, 480)
+        self.resize(1300, 680)
+        self.setMinimumSize(1160, 480)
 
         self.mini_window = DesktopFloatingWidget()
         self.mini_window.bind_streamers(self.streamers)
@@ -1294,8 +1295,12 @@ class MainWindow(QMainWindow):
         if card is not None:
             card._refresh_last_offline_label()
 
-    def _collect_streamer_sessions(self, s: Streamer) -> list[LiveSessionRecord]:
-        sessions = self.storage.load_live_sessions(s.username, limit=50)
+    def _collect_streamer_sessions(
+        self, s: Streamer, max_items: int = 5
+    ) -> list[LiveSessionRecord]:
+        from datetime import datetime
+
+        sessions = self.storage.load_live_sessions(s.username, limit=20)
         if not sessions and (s.last_start_time > 0 or s.last_finish_time > 0):
             sessions = [
                 LiveSessionRecord(
@@ -1306,7 +1311,47 @@ class MainWindow(QMainWindow):
                     title=s.room_title,
                 )
             ]
-        return sessions
+
+        # Also merge non-overlapping past recording history entries so users immediately
+        # see up to `max_items` recent sessions even before new live_sessions accumulate.
+        uname_low = s.username.lstrip("@").strip().lower()
+        for hrec in self.history:
+            if len(sessions) >= max_items:
+                break
+            if hrec.username.lstrip("@").strip().lower() != uname_low:
+                continue
+            try:
+                st_ts = int(
+                    datetime.strptime(hrec.started_at, "%Y-%m-%d %H:%M:%S").timestamp()
+                )
+                ed_ts = int(
+                    datetime.strptime(hrec.ended_at, "%Y-%m-%d %H:%M:%S").timestamp()
+                )
+            except Exception:
+                continue
+            overlaps = False
+            for ex in sessions:
+                ex_s = ex.start_time or ex.finish_time
+                ex_e = ex.finish_time or (ex_s + 7200)
+                if ex_s > 0 and not (ed_ts < ex_s - 1200 or st_ts > ex_e + 1200):
+                    overlaps = True
+                    break
+            if not overlaps:
+                sessions.append(
+                    LiveSessionRecord(
+                        room_id=f"rec_{hrec.id}",
+                        username=uname_low,
+                        start_time=st_ts,
+                        finish_time=ed_ts,
+                        title="",
+                    )
+                )
+
+        sessions.sort(
+            key=lambda r: r.start_time if r.start_time > 0 else r.finish_time,
+            reverse=True,
+        )
+        return sessions[:max_items]
 
     def _on_open_live_history(self, streamer_id: str) -> None:
         s = self._find_streamer(streamer_id)
