@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
+from typing import Iterator
 
 from .browser_scanner import (
     BrowserEntry,
@@ -31,6 +34,8 @@ from .models import (
 DEFAULT_DB_PATH = DATA_DIR / "otoshiori.db"
 DEFAULT_SECRETS_PATH = DATA_DIR / "secrets.local.json"
 
+logger = logging.getLogger("otoshiori.db")
+
 
 class StorageManager:
     """Thread-safe SQLite database + auto-migrating schema + normalized absolute path storage."""
@@ -46,15 +51,21 @@ class StorageManager:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_and_migrate_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_and_migrate_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS streamers (
@@ -169,9 +180,19 @@ class StorageManager:
 
     def load_settings(self) -> AppSettings:
         settings = AppSettings()
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT key, value FROM preferences").fetchall()
-            prefs = {r["key"]: r["value"] for r in rows}
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT key, value FROM preferences").fetchall()
+                prefs = {r["key"]: r["value"] for r in rows}
+
+            sec_raw: dict | None = None
+            if self.secrets_path.is_file():
+                try:
+                    parsed = json.loads(self.secrets_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        sec_raw = parsed
+                except Exception as exc:
+                    logger.warning("Failed to read secrets file: %s", exc)
 
         if "save_dir" in prefs and prefs["save_dir"].strip():
             settings.save_dir = norm_abs_win_path(prefs["save_dir"])
@@ -213,15 +234,13 @@ class StorageManager:
                 pass
         if "obs_current_profile" in prefs:
             settings.obs_current_profile = prefs["obs_current_profile"]
+        if prefs.get("stream_quality") in ("origin", "hd", "sd"):
+            settings.stream_quality = prefs["stream_quality"]
 
-        if self.secrets_path.is_file():
-            try:
-                sec = json.loads(self.secrets_path.read_text(encoding="utf-8"))
-                if isinstance(sec, dict):
-                    settings.obs_password = str(sec.get("obs_password", ""))
-                    settings.proxy_url = str(sec.get("proxy_url", ""))
-            except Exception:
-                pass
+        if sec_raw is not None:
+            settings.obs_password = str(sec_raw.get("obs_password", ""))
+            settings.proxy_url = str(sec_raw.get("proxy_url", ""))
+            settings.tiktok_cookie = str(sec_raw.get("tiktok_cookie", ""))
         return settings
 
     def save_settings(self, settings: AppSettings) -> None:
@@ -246,23 +265,29 @@ class StorageManager:
                 json.dumps(settings.obs_profiles_cache, ensure_ascii=False),
             ),
             ("obs_current_profile", settings.obs_current_profile),
+            ("stream_protocol", settings.stream_protocol),
+            ("stream_quality", settings.stream_quality),
         ]
-        with self._lock, self._connect() as conn:
-            conn.executemany(
-                "INSERT INTO preferences (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                items,
-            )
+        with self._lock:
+            with self._connect() as conn:
+                conn.executemany(
+                    "INSERT INTO preferences (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    items,
+                )
 
-        self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
-        sec_payload = {
-            "obs_password": settings.obs_password,
-            "proxy_url": settings.proxy_url,
-        }
-        self.secrets_path.write_text(
-            json.dumps(sec_payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+            self.secrets_path.parent.mkdir(parents=True, exist_ok=True)
+            sec_payload = {
+                "obs_password": settings.obs_password,
+                "proxy_url": settings.proxy_url,
+                "tiktok_cookie": settings.tiktok_cookie,
+            }
+            tmp_path = self.secrets_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(sec_payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(str(tmp_path), str(self.secrets_path))
 
     def set_preference(self, key: str, value: str) -> None:
         if key in ("save_dir", "browser_path") and value.strip():
@@ -642,43 +667,45 @@ class StorageManager:
                 (limit,),
             ).fetchall()
 
-            for r in rows:
-                keys = r.keys()
-                orig_fp = r["file_path"] or ""
-                orig_fd = r["folder_path"] or ""
-                norm_fp, norm_fd = self._normalize_and_repair_record_paths(
-                    orig_fp,
-                    orig_fd,
-                    r["nickname"],
-                    r["username"],
-                    save_root,
-                )
-                if norm_fp != orig_fp or norm_fd != orig_fd:
-                    repaired_updates.append((norm_fp, norm_fd, r["id"]))
+        # Perform filesystem path verification/repair outside the DB lock
+        for r in rows:
+            keys = r.keys()
+            orig_fp = r["file_path"] or ""
+            orig_fd = r["folder_path"] or ""
+            norm_fp, norm_fd = self._normalize_and_repair_record_paths(
+                orig_fp,
+                orig_fd,
+                r["nickname"],
+                r["username"],
+                save_root,
+            )
+            if norm_fp != orig_fp or norm_fd != orig_fd:
+                repaired_updates.append((norm_fp, norm_fd, r["id"]))
 
-                av_p = r["avatar_path"] or ""
-                out.append(
-                    RecordingRecord(
-                        id=r["id"],
-                        nickname=r["nickname"],
-                        username=r["username"],
-                        engine=r["engine"],
-                        file_format=r["file_format"],
-                        mode=r["mode"],
-                        started_at=r["started_at"],
-                        ended_at=r["ended_at"],
-                        duration=r["duration"],
-                        file_path=norm_fp,
-                        folder_path=norm_fd,
-                        avatar_color=r["avatar_color"],
-                        avatar_path=norm_abs_win_path(av_p) if av_p else "",
-                        obs_profile=(
-                            r["obs_profile"] if "obs_profile" in keys else ""
-                        ),
-                    )
+            av_p = r["avatar_path"] or ""
+            out.append(
+                RecordingRecord(
+                    id=r["id"],
+                    nickname=r["nickname"],
+                    username=r["username"],
+                    engine=r["engine"],
+                    file_format=r["file_format"],
+                    mode=r["mode"],
+                    started_at=r["started_at"],
+                    ended_at=r["ended_at"],
+                    duration=r["duration"],
+                    file_path=norm_fp,
+                    folder_path=norm_fd,
+                    avatar_color=r["avatar_color"],
+                    avatar_path=norm_abs_win_path(av_p) if av_p else "",
+                    obs_profile=(
+                        r["obs_profile"] if "obs_profile" in keys else ""
+                    ),
                 )
+            )
 
-            if repaired_updates:
+        if repaired_updates:
+            with self._lock, self._connect() as conn:
                 conn.executemany(
                     "UPDATE recording_history SET file_path = ?, folder_path = ? WHERE id = ?",
                     repaired_updates,
@@ -756,15 +783,29 @@ class StorageManager:
         file_path: str = "",
         delete_local_file: bool = False,
     ) -> None:
+        self.delete_histories_batch(
+            [(record_id, file_path)], delete_local_file=delete_local_file
+        )
+
+    def delete_histories_batch(
+        self,
+        items: list[tuple[str, str]],
+        delete_local_file: bool = False,
+    ) -> None:
+        if not items:
+            return
+        ids = [(rid,) for rid, _ in items if rid]
         with self._lock, self._connect() as conn:
             save_root = self._get_configured_save_root_unlocked(conn)
-            conn.execute(
-                "DELETE FROM recording_history WHERE id = ?", (record_id,)
+            conn.executemany(
+                "DELETE FROM recording_history WHERE id = ?", ids
             )
-        if delete_local_file and file_path.strip():
-            try:
-                abs_fp = norm_abs_win_path(file_path, base_dir=save_root)
-                if abs_fp and os.path.isfile(abs_fp):
-                    os.remove(abs_fp)
-            except Exception:
-                pass
+        if delete_local_file:
+            for _rid, fp in items:
+                if fp and fp.strip():
+                    try:
+                        abs_fp = norm_abs_win_path(fp, base_dir=save_root)
+                        if abs_fp and os.path.isfile(abs_fp):
+                            os.remove(abs_fp)
+                    except Exception:
+                        pass

@@ -49,6 +49,25 @@ _SIGI_RE = re.compile(
 )
 
 
+def normalize_tiktok_cookie(raw_cookie: str = "") -> str:
+    """
+    Normalize user-supplied TikTok Cookie / sessionid into a clean HTTP `Cookie` header value.
+    Accepts raw `sessionid` value (no '='), `sessionid=...`, or full `Cookie: ...` header string.
+    """
+    s = (raw_cookie or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("cookie:"):
+        s = s[7:].strip()
+    # Strip newlines/CR to keep HTTP header strictly valid
+    s = s.replace("\r", "").replace("\n", "").strip()
+    if not s:
+        return ""
+    if "=" not in s:
+        return f"sessionid={s}"
+    return s
+
+
 def resolve_proxy_url(configured_proxy: str = "") -> str | None:
     """Resolve explicit proxy or Windows system proxy; support 'direct'/'none' to bypass."""
     raw = configured_proxy.strip()
@@ -105,15 +124,29 @@ def _parse_http_date_seconds(date_hdr: str) -> int:
 
 
 def extract_stream_url_from_live_room(
-    lr_obj: object, prefer_video: bool = True
+    lr_obj: object,
+    prefer_video: bool = True,
+    prefer_protocol: str = "flv",
+    prefer_quality: str = "origin",
 ) -> str:
     """
     Extract direct HTTP FLV / HLS stream URL from TikTok `liveRoom` or Webcast `room` object.
-    Supports `streamData.pull_data.stream_data`, `streamUrl.live_core_sdk_data`,
-    `streamUrl.flv_pull_url`, and `streamUrl.hls_pull_url(_map)`.
+    Defaults to FLV because many TikTok live rooms return HTTP 404 on HLS `.m3u8` URLs.
     """
     if not isinstance(lr_obj, dict):
         return ""
+
+    proto_order = ("flv", "hls") if prefer_protocol == "flv" else ("hls", "flv")
+
+    if prefer_quality == "sd":
+        base_q = ["sd", "ld", "hd", "hd_60", "origin", "uhd", "uhd_60"]
+        map_q = ("SD1", "SD2", "HD1", "FULL_HD1", "ORIGIN", "ORIGION")
+    elif prefer_quality == "hd":
+        base_q = ["hd_60", "hd", "origin", "uhd_60", "uhd", "sd", "ld"]
+        map_q = ("HD1", "FULL_HD1", "ORIGIN", "ORIGION", "SD1", "SD2")
+    else:
+        base_q = ["origin", "uhd_60", "uhd", "hd_60", "hd", "sd", "ld"]
+        map_q = ("ORIGIN", "ORIGION", "FULL_HD1", "HD1", "SD1", "SD2")
 
     def _pick_from_sdk_json(raw_sd: object) -> str:
         if not isinstance(raw_sd, str) or not raw_sd.strip():
@@ -125,15 +158,7 @@ def extract_stream_url_from_live_room(
         qualities = sd.get("data")
         if not isinstance(qualities, dict) or not qualities:
             return ""
-        ordered_keys = [
-            "origin",
-            "uhd_60",
-            "uhd",
-            "hd_60",
-            "hd",
-            "sd",
-            "ld",
-        ]
+        ordered_keys = list(base_q)
         for k in qualities.keys():
             if k not in ordered_keys and k != "ao":
                 ordered_keys.append(k)
@@ -150,7 +175,7 @@ def extract_stream_url_from_live_room(
                 b_obj = q_blk.get(branch)
                 if not isinstance(b_obj, dict):
                     continue
-                for proto in ("flv", "hls"):
+                for proto in proto_order:
                     u = b_obj.get(proto)
                     if isinstance(u, str) and u.startswith(("http://", "https://")):
                         return u
@@ -172,27 +197,35 @@ def extract_stream_url_from_live_room(
         if picked:
             return picked
 
-        flv_map = su.get("flv_pull_url")
-        if isinstance(flv_map, dict):
-            for k in ("ORIGIN", "ORIGION", "FULL_HD1", "HD1", "SD1", "SD2", *flv_map.keys()):
-                u = flv_map.get(k)
-                if isinstance(u, str) and u.startswith(("http://", "https://")):
-                    return u
+        def _pick_hls() -> str:
+            hls_map = su.get("hls_pull_url_map")
+            if isinstance(hls_map, dict):
+                for k in (*map_q, *hls_map.keys()):
+                    u = hls_map.get(k)
+                    if isinstance(u, str) and u.startswith(("http://", "https://")):
+                        return u
+            hls_u = su.get("hls_pull_url")
+            if isinstance(hls_u, str) and hls_u.startswith(("http://", "https://")):
+                return hls_u
+            return ""
 
-        rtmp_u = su.get("rtmp_pull_url")
-        if isinstance(rtmp_u, str) and rtmp_u.startswith(("http://", "https://")):
-            return rtmp_u
+        def _pick_flv() -> str:
+            flv_map = su.get("flv_pull_url")
+            if isinstance(flv_map, dict):
+                for k in (*map_q, *flv_map.keys()):
+                    u = flv_map.get(k)
+                    if isinstance(u, str) and u.startswith(("http://", "https://")):
+                        return u
+            rtmp_u = su.get("rtmp_pull_url")
+            if isinstance(rtmp_u, str) and rtmp_u.startswith(("http://", "https://")):
+                return rtmp_u
+            return ""
 
-        hls_map = su.get("hls_pull_url_map")
-        if isinstance(hls_map, dict):
-            for k in ("ORIGIN", "ORIGION", "FULL_HD1", "HD1", "SD1", "SD2", *hls_map.keys()):
-                u = hls_map.get(k)
-                if isinstance(u, str) and u.startswith(("http://", "https://")):
-                    return u
-
-        hls_u = su.get("hls_pull_url")
-        if isinstance(hls_u, str) and hls_u.startswith(("http://", "https://")):
-            return hls_u
+        pickers = (_pick_flv, _pick_hls) if prefer_protocol == "flv" else (_pick_hls, _pick_flv)
+        for fn in pickers:
+            u = fn()
+            if u:
+                return u
 
     return ""
 
@@ -214,7 +247,19 @@ def save_cropped_avatar_96(raw_bytes: bytes, dest_path: Path) -> bool:
         Qt.TransformationMode.SmoothTransformation,
     )
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    return scaled.save(str(dest_path), "PNG")
+    tmp_path = dest_path.with_suffix(".png.tmp")
+    ok = scaled.save(str(tmp_path), "PNG")
+    if ok and tmp_path.is_file():
+        try:
+            os.replace(str(tmp_path), str(dest_path))
+            return True
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+    return False
 
 
 @dataclass
@@ -243,6 +288,19 @@ class TikTokHttpClient:
 
     def __init__(self) -> None:
         self._session: aiohttp.ClientSession | None = None
+        self._cffi_session: Any = None
+
+    def _ensure_cffi_session(self):
+        if _curl_requests is None:
+            return None
+        if self._cffi_session is None:
+            async_cls = getattr(_curl_requests, "AsyncSession", None)
+            if async_cls is not None:
+                self._cffi_session = async_cls(
+                    impersonate="chrome",
+                    max_clients=8,
+                )
+        return self._cffi_session
 
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -261,6 +319,12 @@ class TikTokHttpClient:
         return self._session
 
     async def close(self) -> None:
+        if self._cffi_session is not None:
+            try:
+                await self._cffi_session.close()
+            except Exception:
+                pass
+            self._cffi_session = None
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -281,18 +345,27 @@ class TikTokHttpClient:
             try:
                 if _curl_requests is not None:
                     req_headers = dict(headers) if headers else None
-
-                    def _do_cffi_get():
-                        return _curl_requests.get(
+                    cffi_sess = self._ensure_cffi_session()
+                    if cffi_sess is not None:
+                        resp = await cffi_sess.get(
                             url,
                             proxies=proxies,
                             headers=req_headers,
-                            impersonate="chrome",
                             allow_redirects=True,
                             timeout=total_timeout,
                         )
+                    else:
+                        def _do_cffi_get():
+                            return _curl_requests.get(
+                                url,
+                                proxies=proxies,
+                                headers=req_headers,
+                                impersonate="chrome",
+                                allow_redirects=True,
+                                timeout=total_timeout,
+                            )
 
-                    resp = await asyncio.to_thread(_do_cffi_get)
+                        resp = await asyncio.to_thread(_do_cffi_get)
                     status = int(resp.status_code)
                     final_url = str(resp.url)
                     raw = bytes(resp.content or b"")
@@ -300,9 +373,18 @@ class TikTokHttpClient:
                         resp.headers.get("date", "")
                         or resp.headers.get("Date", "")
                     )
-                    if status == 403 and retry_on_403 and attempt + 1 < attempts:
-                        await asyncio.sleep(0.45 * (attempt + 1))
-                        continue
+                    if status == 403:
+                        # Reset shared cffi session on 403 so a WAF-flagged cookie doesn't poison subsequent polls
+                        if self._cffi_session is not None:
+                            old_sess = self._cffi_session
+                            self._cffi_session = None
+                            try:
+                                await old_sess.close()
+                            except Exception:
+                                pass
+                        if retry_on_403 and attempt + 1 < attempts:
+                            await asyncio.sleep(0.45 * (attempt + 1))
+                            continue
                     return status, final_url, raw, hdr_ts
 
                 session = await self._ensure_session()
@@ -325,6 +407,14 @@ class TikTokHttpClient:
                 raise
             except Exception as exc:
                 last_exc = exc
+                # Reset persistent cffi session on transport error (e.g. after TUN/proxy node switch)
+                if self._cffi_session is not None:
+                    old_sess = self._cffi_session
+                    self._cffi_session = None
+                    try:
+                        await old_sess.close()
+                    except Exception:
+                        pass
                 if attempt + 1 < attempts:
                     await asyncio.sleep(0.45)
         assert last_exc is not None
@@ -379,6 +469,7 @@ class TikTokHttpClient:
         proxy: str | None,
         prefer_video: bool = True,
         total_timeout: float = 7.0,
+        cookie_header: str = "",
     ) -> dict | None:
         """
         Query `webcast.tiktok.com/webcast/room/info/` (no WAF, no 403 burst limit):
@@ -388,11 +479,14 @@ class TikTokHttpClient:
         if not _is_valid_room_id(room_id):
             return None
         url = f"https://webcast.tiktok.com/webcast/room/info/?aid=1988&room_id={room_id}"
+        hdrs = {"Accept": "application/json, text/plain, */*"}
+        if cookie_header:
+            hdrs["Cookie"] = cookie_header
         try:
             code, _, raw, hdr_ts = await self._get_with_retry(
                 url,
                 proxy=proxy,
-                headers={"Accept": "application/json, text/plain, */*"},
+                headers=hdrs,
                 total_timeout=total_timeout,
                 retries=2,
             )
@@ -401,6 +495,11 @@ class TikTokHttpClient:
             payload = json.loads(raw.decode("utf-8", errors="replace"))
             if not isinstance(payload, dict):
                 return None
+            if payload.get("status_code") in (4003110, 20003):
+                return {
+                    "login_required": True,
+                    "status_code": int(payload.get("status_code") or 0),
+                }
             r_data = payload.get("data")
             if not isinstance(r_data, dict):
                 return None
@@ -512,16 +611,20 @@ class TikTokHttpClient:
         retries: int = 2,
         prefer_video: bool = True,
         is_priority: bool = False,
+        cookie_header: str = "",
     ) -> dict | None:
         url = (
             f"https://www.tiktok.com/api-live/user/room/"
             f"?aid=1988&sourceType=54&uniqueId={username}"
         )
         eff_retries = max(retries, 3) if is_priority else max(retries, 2)
+        hdrs = {"Accept": "application/json, text/plain, */*"}
+        if cookie_header:
+            hdrs["Cookie"] = cookie_header
         code, _, raw, hdr_ts = await self._get_with_retry(
             url,
             proxy=proxy,
-            headers={"Accept": "application/json, text/plain, */*"},
+            headers=hdrs,
             total_timeout=total_timeout,
             retries=eff_retries,
             retry_on_403=True,
@@ -751,9 +854,9 @@ class TikTokHttpClient:
 
         if _is_valid_room_id(room_id):
             alive = await self._check_webcast_alive(room_id, proxy)
-            if alive is False:
-                return "offline", ""
-            return "live", room_id
+            if alive is True:
+                return "live", room_id
+            return "offline", ""
 
         return "offline", ""
 
@@ -763,6 +866,7 @@ class TikTokHttpClient:
         proxy: str | None,
         prefer_video: bool = True,
         total_timeout: float = 6.0,
+        cookie_header: str = "",
     ) -> TikTokProbeResult:
         """
         Ensure authoritative `create_time`, `server_now`, and `stream_url` by querying
@@ -782,8 +886,9 @@ class TikTokHttpClient:
             proxy=proxy,
             prefer_video=prefer_video,
             total_timeout=total_timeout,
+            cookie_header=cookie_header,
         )
-        if not wc:
+        if not wc or wc.get("login_required"):
             return result
         if wc["probe_status"] == "offline":
             return TikTokProbeResult(
@@ -823,12 +928,14 @@ class TikTokHttpClient:
         is_priority: bool = False,
         fetch_offline_history: bool = False,
         known_last_room_id: str = "",
+        tiktok_cookie: str = "",
     ) -> TikTokProbeResult:
         username = extract_tiktok_username(raw_username)
         if not username:
             return TikTokProbeResult(ok=False, username="", error="empty_username")
 
         proxy = resolve_proxy_url(configured_proxy)
+        cookie_hdr = normalize_tiktok_cookie(tiktok_cookie)
 
         try:
             # Tier 0: Direct webcast/room/info when we already know an active room_id
@@ -841,8 +948,9 @@ class TikTokHttpClient:
                     proxy=proxy,
                     prefer_video=prefer_video,
                     total_timeout=7.0,
+                    cookie_header=cookie_hdr,
                 )
-                if wc_info is not None:
+                if wc_info is not None and not wc_info.get("login_required"):
                     if wc_info["probe_status"] in ("live", "away"):
                         return TikTokProbeResult(
                             ok=True,
@@ -870,6 +978,7 @@ class TikTokHttpClient:
                 retries=1,
                 prefer_video=prefer_video,
                 is_priority=is_priority,
+                cookie_header=cookie_hdr,
             )
             if api_parsed and api_parsed.get("found_payload"):
                 status, active_rid = await self._resolve_dual_fallback_status(
@@ -907,8 +1016,9 @@ class TikTokHttpClient:
                             proxy=proxy,
                             prefer_video=False,
                             total_timeout=6.0,
+                            cookie_header=cookie_hdr,
                         )
-                        if wc_off is not None:
+                        if wc_off is not None and not wc_off.get("login_required"):
                             last_st = wc_off.get("last_start_time") or last_st
                             last_ft = wc_off.get("last_finish_time") or 0
                             last_title = wc_off.get("last_room_title") or last_title
@@ -930,7 +1040,10 @@ class TikTokHttpClient:
                     stream_url=api_parsed.get("stream_url", "") if status != "offline" else "",
                 )
                 return await self._enrich_live_from_webcast(
-                    res, proxy=proxy, prefer_video=prefer_video
+                    res,
+                    proxy=proxy,
+                    prefer_video=prefer_video,
+                    cookie_header=cookie_hdr,
                 )
 
             if api_parsed and api_parsed.get("rate_limited"):
@@ -1050,7 +1163,10 @@ class TikTokHttpClient:
                 stream_url=parsed.get("stream_url", "") if status != "offline" else "",
             )
             return await self._enrich_live_from_webcast(
-                res, proxy=proxy, prefer_video=prefer_video
+                res,
+                proxy=proxy,
+                prefer_video=prefer_video,
+                cookie_header=cookie_hdr,
             )
         except asyncio.CancelledError:
             raise
@@ -1065,17 +1181,19 @@ class TikTokHttpClient:
         configured_proxy: str = "",
         prefer_video: bool = True,
         known_room_id: str = "",
+        tiktok_cookie: str = "",
     ) -> TikTokProbeResult:
         """
         Low-latency real-time live verification right before manual recording:
         0) Direct `webcast/room/info/` if `known_room_id` is already known (~200ms, zero WAF)
-        1) `/api-live/user/room/` with 403 retry & session refresh + webcast enrichment
+        1) `/api-live/user/room/` with 403 retry & webcast enrichment
         2) Fast live-page HTML fallback only if JSON endpoint didn't respond
         """
         username = extract_tiktok_username(raw_username)
         if not username:
             return TikTokProbeResult(ok=False, username="", error="empty_username")
         proxy = resolve_proxy_url(configured_proxy)
+        cookie_hdr = normalize_tiktok_cookie(tiktok_cookie)
         try:
             # Tier 0: Direct webcast/room/info if room_id is already known
             if _is_valid_room_id(known_room_id):
@@ -1084,8 +1202,13 @@ class TikTokHttpClient:
                     proxy=proxy,
                     prefer_video=prefer_video,
                     total_timeout=5.0,
+                    cookie_header=cookie_hdr,
                 )
-                if wc_info is not None and wc_info["probe_status"] in ("live", "away"):
+                if (
+                    wc_info is not None
+                    and not wc_info.get("login_required")
+                    and wc_info["probe_status"] in ("live", "away")
+                ):
                     return TikTokProbeResult(
                         ok=True,
                         username=username,
@@ -1106,6 +1229,7 @@ class TikTokHttpClient:
                 retries=1,
                 prefer_video=prefer_video,
                 is_priority=True,
+                cookie_header=cookie_hdr,
             )
             if api_parsed and api_parsed.get("found_payload"):
                 status, active_rid = await self._resolve_dual_fallback_status(
@@ -1124,7 +1248,11 @@ class TikTokHttpClient:
                     stream_url=api_parsed.get("stream_url", "") if status != "offline" else "",
                 )
                 return await self._enrich_live_from_webcast(
-                    res, proxy=proxy, prefer_video=prefer_video, total_timeout=5.0
+                    res,
+                    proxy=proxy,
+                    prefer_video=prefer_video,
+                    total_timeout=5.0,
+                    cookie_header=cookie_hdr,
                 )
             if api_parsed and api_parsed.get("api_user_missing"):
                 return TikTokProbeResult(
@@ -1178,7 +1306,11 @@ class TikTokHttpClient:
                 stream_url=parsed.get("stream_url", "") if status != "offline" else "",
             )
             return await self._enrich_live_from_webcast(
-                res, proxy=proxy, prefer_video=prefer_video, total_timeout=5.0
+                res,
+                proxy=proxy,
+                prefer_video=prefer_video,
+                total_timeout=5.0,
+                cookie_header=cookie_hdr,
             )
         except asyncio.CancelledError:
             raise
@@ -1192,6 +1324,7 @@ class TikTokHttpClient:
         raw_username: str,
         configured_proxy: str = "",
         known_room_id: str = "",
+        tiktok_cookie: str = "",
     ) -> dict:
         """
         Real-time lookup of a streamer's latest live session (start_time, finish_time,
@@ -1201,6 +1334,7 @@ class TikTokHttpClient:
         if not username:
             return {"ok": False, "error": "empty_username"}
         proxy = resolve_proxy_url(configured_proxy)
+        cookie_hdr = normalize_tiktok_cookie(tiktok_cookie)
         try:
             api_parsed = await self._probe_via_api_live_room(
                 username,
@@ -1209,6 +1343,7 @@ class TikTokHttpClient:
                 retries=2,
                 prefer_video=False,
                 is_priority=True,
+                cookie_header=cookie_hdr,
             )
             rid = ""
             is_live = False
@@ -1243,7 +1378,11 @@ class TikTokHttpClient:
 
             if _is_valid_room_id(rid):
                 wc = await self.fetch_webcast_room_info(
-                    rid, proxy=proxy, prefer_video=False, total_timeout=6.5
+                    rid,
+                    proxy=proxy,
+                    prefer_video=False,
+                    total_timeout=6.5,
+                    cookie_header=cookie_hdr,
                 )
                 if wc is not None:
                     is_live = wc["probe_status"] in ("live", "away")

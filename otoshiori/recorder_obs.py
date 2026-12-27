@@ -49,7 +49,9 @@ PURE_AUDIO_FORMATS = {
 # Strict pure-blacklist error keywords ONLY (Section I-1):
 # Never require 'LIVE' or reject 'tiktok.com' / '@username' titles!
 _EXPLICIT_ERROR_KEYWORDS = (
-    "403",
+    "403 forbidden",
+    "http 403",
+    "error 403",
     "access denied",
     "アクセスが拒否",
     "err_",
@@ -877,6 +879,11 @@ class ObsRecorderManager:
         self._archive_wait_secs = archive_wait_secs
 
         self._session: ObsRecordSession | None = None
+        self._starting: bool = False
+        self._poll_err_streak: int = 0
+        self._req_lock = threading.Lock()
+        self._req_client: Any = None
+        self._req_sig: tuple[int, str] | None = None
         self._event_client: Any = None
         self._ext_lock = threading.Lock()
         self._externally_stopped = False
@@ -903,21 +910,45 @@ class ObsRecorderManager:
             self._session is not None and not self._session.guard_completed
         )
 
-    def _call_obs_sync(self, fn: Callable[[Any], Any]) -> Any:
-        client = self._client_factory(
-            "127.0.0.1",
-            int(self._settings.obs_port),
-            self._settings.obs_password,
-        )
-        try:
-            return fn(client)
-        finally:
-            disconnect = getattr(client, "disconnect", None)
+    def close_req_client_sync(self) -> None:
+        with self._req_lock:
+            self._disconnect_req_client_unlocked()
+
+    def _disconnect_req_client_unlocked(self) -> None:
+        cli = self._req_client
+        self._req_client = None
+        self._req_sig = None
+        if cli is not None:
+            disconnect = getattr(cli, "disconnect", None)
             if callable(disconnect):
                 try:
                     disconnect()
                 except Exception:
                     pass
+
+    def _call_obs_sync(self, fn: Callable[[Any], Any]) -> Any:
+        """Invoke an OBS WebSocket RPC using a persistent, auto-reconnecting ReqClient."""
+        port = int(self._settings.obs_port)
+        pwd = self._settings.obs_password
+        sig = (port, pwd)
+
+        with self._req_lock:
+            if self._req_client is None or self._req_sig != sig:
+                self._disconnect_req_client_unlocked()
+                self._req_client = self._client_factory("127.0.0.1", port, pwd)
+                self._req_sig = sig
+            try:
+                return fn(self._req_client)
+            except Exception:
+                # Reconnect once in case OBS restarted or the persistent socket went stale
+                self._disconnect_req_client_unlocked()
+                self._req_client = self._client_factory("127.0.0.1", port, pwd)
+                self._req_sig = sig
+                try:
+                    return fn(self._req_client)
+                except Exception:
+                    self._disconnect_req_client_unlocked()
+                    raise
 
     def _start_event_listener_sync(self) -> None:
         self._stop_event_listener_sync()
@@ -1091,8 +1122,8 @@ class ObsRecorderManager:
                     if u_low in info.title.lower() or "tiktok" in info.title.lower():
                         target_info = info
                         break
-                if target_info is None:
-                    target_info = next(iter(cur_map.values()))
+                # Do NOT blindly fall back to an unrelated existing user browser window,
+                # otherwise stopping/aborting could close the user's own work window.
 
         if target_info is not None:
             latest_title = (
@@ -1146,6 +1177,18 @@ class ObsRecorderManager:
             return ObsStartResult(
                 status="busy", err_key="err_obs_busy_conflict"
             )
+        if self._starting:
+            return ObsStartResult(
+                status="busy", err_key="err_obs_busy_conflict"
+            )
+        self._starting = True
+        self._poll_err_streak = 0
+        try:
+            return await self._start_session_detailed_impl(streamer)
+        finally:
+            self._starting = False
+
+    async def _start_session_detailed_impl(self, streamer: Streamer) -> ObsStartResult:
 
         target_profile = streamer.obs_profile.strip()
 
@@ -1483,6 +1526,7 @@ class ObsRecorderManager:
 
         try:
             active, opath = await asyncio.to_thread(self._call_obs_sync, _poll)
+            self._poll_err_streak = 0
             if (
                 opath
                 and self._session is not None
@@ -1492,7 +1536,12 @@ class ObsRecorderManager:
             if not active and self._session is not None:
                 return self._session.streamer_id
         except Exception:
-            pass
+            self._poll_err_streak += 1
+            # If OBS WebSocket is unreachable for 3 consecutive polls (~9s), assume OBS crashed/closed
+            # so the app does not remain stuck in "recording" forever.
+            if self._poll_err_streak >= 3 and self._session is not None:
+                self._poll_err_streak = 0
+                return self._session.streamer_id
         return None
 
     async def stop_and_finalize(

@@ -4,6 +4,7 @@ data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 data/secrets.local.json
+data/logs/
 .env
 
 # Cached avatars, temp segments & local binaries

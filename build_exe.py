@@ -77,13 +77,15 @@ def build() -> int:
         "PySide6.QtSensors",
         "PySide6.QtSerialPort",
     ]
+    use_onedir = "--onedir" in sys.argv
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onefile",
+        "--onedir" if use_onedir else "--onefile",
+        "--noupx",
         "--windowed",
         "--name",
         "Otoshiori",
@@ -103,10 +105,14 @@ def build() -> int:
     print("Running:", " ".join(cmd))
     proc = subprocess.run(cmd, cwd=str(ROOT))
     if proc.returncode == 0:
-        out_exe = ROOT / "dist" / "Otoshiori.exe"
-        if out_exe.is_file():
-            mb = out_exe.stat().st_size / (1024 * 1024)
-            print(f"\nBuilt portable EXE: {out_exe} ({mb:.1f} MB)")
+        if use_onedir:
+            out_dir = ROOT / "dist" / "Otoshiori"
+            print(f"\nBuilt portable folder: {out_dir}")
+        else:
+            out_exe = ROOT / "dist" / "Otoshiori.exe"
+            if out_exe.is_file():
+                mb = out_exe.stat().st_size / (1024 * 1024)
+                print(f"\nBuilt portable EXE: {out_exe} ({mb:.1f} MB)")
     return proc.returncode
 
 

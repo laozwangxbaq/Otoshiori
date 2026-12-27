@@ -28,6 +28,7 @@ class StreamerFSM:
     was_recording: bool = False
     notified_this_session: bool = False
     obs_conflict_notified: bool = False
+    local_err_notified: bool = False
     active_create_time: int = 0
     next_poll_at: float = 0.0
     error_streak: int = 0
@@ -38,6 +39,7 @@ class StreamerFSM:
         self.was_recording = False
         self.notified_this_session = False
         self.obs_conflict_notified = False
+        self.local_err_notified = False
         self.active_create_time = 0
 
     def apply_probe(
@@ -66,6 +68,7 @@ class StreamerFSM:
             self.active_create_time = ct
             self.away_since = None
             self.obs_conflict_notified = False
+            self.local_err_notified = False
             if probe_status == "live":
                 self.notified_this_session = True
                 self.was_recording = False

@@ -364,6 +364,17 @@ class StreamerDialog(QDialog):
         if self.isVisible():
             apply_windows_titlebar_theme(int(self.winId()))
 
+    def done(self, r: int) -> None:
+        try:
+            i18n.language_changed.disconnect(self._on_lang_changed)
+        except Exception:
+            pass
+        try:
+            theme_mgr.theme_changed.disconnect(self._sync_titlebar)
+        except Exception:
+            pass
+        super().done(r)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         apply_windows_titlebar_theme(int(self.winId()))
@@ -395,14 +406,26 @@ class StreamerDialog(QDialog):
         idx = self.cmb_obs_prof.findData(target)
         self.cmb_obs_prof.setCurrentIndex(max(0, idx))
 
+    def apply_obs_profiles(
+        self, profiles: list[str], current_profile: str = ""
+    ) -> None:
+        """Update OBS profile dropdown asynchronously without blocking the UI thread."""
+        prev = str(self.cmb_obs_prof.currentData() or "")
+        self._obs_profiles = list(profiles)
+        if current_profile:
+            self._current_obs_profile = current_profile
+        self._populate_obs_profiles(prev)
+
     def _refresh_obs_profiles(self) -> None:
         prev = str(self.cmb_obs_prof.currentData() or "")
         if self._on_refresh_obs is not None:
-            profs, cur = self._on_refresh_obs()
-            self._obs_profiles = list(profs)
-            if cur:
-                self._current_obs_profile = cur
-        self._populate_obs_profiles(prev)
+            res = self._on_refresh_obs()
+            if isinstance(res, tuple) and len(res) == 2:
+                profs, cur = res
+                self._obs_profiles = list(profs)
+                if cur:
+                    self._current_obs_profile = cur
+                self._populate_obs_profiles(prev)
 
     def _on_mode_switched(self, mode_val: str) -> None:
         self.obs_prof_wrap.setVisible(mode_val == "mode_obs")
@@ -553,6 +576,44 @@ class SettingsDialog(QDialog):
         net_row.addLayout(grace_col)
         root.addLayout(net_row)
 
+        # Optional TikTok Cookie (for login-required / 18+ live rooms)
+        ck_group = QVBoxLayout()
+        ck_group.setSpacing(5)
+        ck_hdr = QHBoxLayout()
+        ck_hdr.setContentsMargins(0, 0, 0, 0)
+        ck_hdr.setSpacing(6)
+        self.lbl_tt_cookie = QLabel()
+        self.lbl_tt_cookie.setObjectName("FormLabel")
+        self.btn_cookie_help = QPushButton("?")
+        self.btn_cookie_help.setFixedSize(18, 18)
+        self.btn_cookie_help.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_cookie_help.setStyleSheet(
+            "QPushButton { border-radius: 9px; font-size: 11px; font-weight: 700; "
+            "padding: 0px; border: 1px solid rgba(128,128,128,0.45); "
+            "background: rgba(128,128,128,0.14); }"
+            "QPushButton:hover { border-color: #E06C53; color: #E06C53; }"
+        )
+        self.btn_cookie_help.clicked.connect(self._show_cookie_help)
+        ck_hdr.addWidget(self.lbl_tt_cookie)
+        ck_hdr.addWidget(self.btn_cookie_help)
+        ck_hdr.addStretch(1)
+        self.inp_tt_cookie = QLineEdit(settings.tiktok_cookie)
+        self.inp_tt_cookie.setEchoMode(QLineEdit.EchoMode.Password)
+        self.inp_tt_cookie.setCursorPosition(0)
+        ck_group.addLayout(ck_hdr)
+        ck_group.addWidget(self.inp_tt_cookie)
+        root.addLayout(ck_group)
+
+        # Video Quality (Origin / HD / SD)
+        qual_group = QVBoxLayout()
+        qual_group.setSpacing(5)
+        self.lbl_stream_qual = QLabel()
+        self.lbl_stream_qual.setObjectName("FormLabel")
+        self.cmb_stream_qual = QComboBox()
+        qual_group.addWidget(self.lbl_stream_qual)
+        qual_group.addWidget(self.cmb_stream_qual)
+        root.addLayout(qual_group)
+
         # OBS Port & Password
         obs_row = QHBoxLayout()
         obs_row.setSpacing(12)
@@ -695,6 +756,20 @@ class SettingsDialog(QDialog):
         self.lbl_save_dir.setText(i18n.t("field_save_dir"))
         self.lbl_proxy.setText(i18n.t("field_proxy"))
         self.inp_proxy.setPlaceholderText(i18n.t("placeholder_proxy"))
+        self.lbl_tt_cookie.setText(i18n.t("field_tiktok_cookie"))
+        self.inp_tt_cookie.setPlaceholderText(i18n.t("placeholder_tiktok_cookie"))
+        self.btn_cookie_help.setToolTip(i18n.t("cookie_help_body"))
+        self.lbl_stream_qual.setText(i18n.t("field_stream_quality"))
+
+        cur_qual = str(self.cmb_stream_qual.currentData() or self._settings.stream_quality or "origin")
+        self.cmb_stream_qual.blockSignals(True)
+        self.cmb_stream_qual.clear()
+        self.cmb_stream_qual.addItem(i18n.t("quality_origin"), "origin")
+        self.cmb_stream_qual.addItem(i18n.t("quality_hd"), "hd")
+        self.cmb_stream_qual.addItem(i18n.t("quality_sd"), "sd")
+        q_idx = self.cmb_stream_qual.findData(cur_qual)
+        self.cmb_stream_qual.setCurrentIndex(q_idx if q_idx >= 0 else 0)
+        self.cmb_stream_qual.blockSignals(False)
         self.lbl_obs_port.setText(i18n.t("field_obs_port"))
         self.lbl_obs_pwd.setText(i18n.t("field_obs_password"))
         self.lbl_browser.setText(i18n.t("field_browser_path"))
@@ -703,6 +778,17 @@ class SettingsDialog(QDialog):
         self.btn_browse_browser.setText(i18n.t("btn_browse"))
         self.btn_cancel.setText(i18n.t("btn_cancel"))
         self.btn_save.setText(i18n.t("btn_save"))
+
+    def _show_cookie_help(self) -> None:
+        dlg = AlertDialog(
+            i18n.t("cookie_help_title"),
+            i18n.t("cookie_help_body"),
+            self,
+        )
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _preview_mini_toggle(self, checked: bool) -> None:
         if self._on_mini_toggle is not None:
@@ -716,10 +802,27 @@ class SettingsDialog(QDialog):
             self.inp_save_dir.setText(str(Path(chosen).resolve()))
 
     def _on_cancel(self) -> None:
-        theme_mgr.set_mode(self._initial_theme_mode)
-        if self._on_mini_toggle is not None:
-            self._on_mini_toggle(self._initial_mini_enabled)
         self.reject()
+
+    def reject(self) -> None:
+        if not getattr(self, "_reverted_preview", False):
+            self._reverted_preview = True
+            theme_mgr.set_mode(self._initial_theme_mode)
+            if self._on_mini_toggle is not None:
+                self._on_mini_toggle(self._initial_mini_enabled)
+        super().reject()
+
+    def done(self, r: int) -> None:
+        for sig, slot in (
+            (i18n.language_changed, self._on_lang_changed),
+            (theme_mgr.theme_changed, self._sync_titlebar),
+            (theme_mgr.mode_changed, self._on_external_mode_changed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        super().done(r)
 
     def _apply_and_accept(self) -> None:
         self._settings.theme_mode = self.theme_picker.value
@@ -728,6 +831,8 @@ class SettingsDialog(QDialog):
             self.inp_save_dir.text().strip() or self._settings.save_dir
         )
         self._settings.proxy_url = self.inp_proxy.text().strip()
+        self._settings.tiktok_cookie = self.inp_tt_cookie.text().strip()
+        self._settings.stream_quality = str(self.cmb_stream_qual.currentData() or "origin")
         self._settings.obs_port = self.spn_obs_port.value()
         self._settings.obs_password = self.inp_obs_pwd.text()
         chosen_br = str(self.cmb_browser.currentData() or "").strip()

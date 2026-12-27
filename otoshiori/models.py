@@ -12,7 +12,7 @@ import sys
 import time
 
 
-MODE_KEYS = ("mode_obs", "mode_local_mp3", "mode_local_mp4")
+MODE_KEYS = ("mode_obs", "mode_local_m4a", "mode_local_mp3", "mode_local_mp4")
 STATUS_KEYS = (
     "status_offline",
     "status_live",
@@ -80,12 +80,14 @@ def norm_abs_win_path(raw_path: str | Path, base_dir: str | Path | None = None) 
 
 
 def normalize_mode_key(raw_mode: str) -> str:
-    """Normalize legacy 'mode_obs_mp3' / 'mode_obs_mp4' / 'OBS' into simplified 3 modes."""
+    """Normalize legacy 'mode_obs_mp3' / 'mode_obs_mp4' / 'OBS' into canonical mode keys."""
     s = (raw_mode or "").strip().lower()
     if s in ("mode_obs", "mode_obs_mp3", "mode_obs_mp4", "obs", "obs mp3", "obs mp4"):
         return "mode_obs"
     if s in ("mode_local_mp4", "local_mp4"):
         return "mode_local_mp4"
+    if s in ("mode_local_m4a", "local_m4a", "m4a"):
+        return "mode_local_m4a"
     return "mode_local_mp3"
 
 
@@ -251,6 +253,33 @@ def open_record_location_in_explorer(
     )
     if sys.platform == "win32":
         if action == "select_file":
+            # Use quotes around path so filenames containing commas are not split by explorer.exe
+            if "," in target:
+                try:
+                    import ctypes
+                    shell32 = ctypes.WinDLL("shell32")
+                    ole32 = ctypes.WinDLL("ole32")
+                    shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+                    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+                    shell32.SHOpenFolderAndSelectItems.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_uint,
+                        ctypes.c_void_p,
+                        ctypes.c_ulong,
+                    ]
+                    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+                    shell32.ILFree.argtypes = [ctypes.c_void_p]
+                    pidl = shell32.ILCreateFromPathW(target)
+                    if pidl:
+                        try:
+                            ole32.CoInitialize(None)
+                            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                            if hr == 0:
+                                return ["SHOpenFolderAndSelectItems", target]
+                        finally:
+                            shell32.ILFree(pidl)
+                except Exception:
+                    pass
             argv = ["explorer", "/select,", target]
         else:
             argv = ["explorer", target]
@@ -455,6 +484,29 @@ def sort_streamers(streamers: list[Streamer], sort_mode: str = "status") -> list
     )
 
 
+def sort_streamers_for_view(
+    streamers: list[Streamer],
+    sort_mode: str = "status",
+    active_group: str = "",
+) -> list[Streamer]:
+    """
+    Separate backend sorting logic for 'All' view vs specific Group views:
+    - 'All' view (`active_group == ''`): honors the user's `sort_mode` ('status' | 'added').
+    - Group view (`active_group != ''`): independent of the All-view sort toggle;
+      always orders cleanly by pin -> live status -> added time.
+    """
+    if active_group:
+        return sorted(
+            streamers,
+            key=lambda s: (
+                0 if s.is_pinned else 1,
+                STATUS_PRIORITY.get(s.status, 9),
+                -s.created_at,
+            ),
+        )
+    return sort_streamers(streamers, sort_mode)
+
+
 @dataclass
 class RecordingRecord:
     id: str
@@ -504,6 +556,7 @@ class AppSettings:
         )
     )
     proxy_url: str = ""
+    tiktok_cookie: str = ""
     obs_port: int = 4455
     obs_password: str = ""
     browser_path: str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
@@ -517,3 +570,5 @@ class AppSettings:
     watch_streamer_id: str = ""
     obs_profiles_cache: list[str] = field(default_factory=list)
     obs_current_profile: str = ""
+    stream_protocol: str = "flv"   # "flv" (most compatible, clean segment reconnect) | "hls"
+    stream_quality: str = "origin" # "origin" | "hd" | "sd"

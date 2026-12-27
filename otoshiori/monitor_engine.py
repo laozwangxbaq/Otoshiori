@@ -3,18 +3,38 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
 import random
+import sys
 import threading
 import time
 
 from PySide6.QtCore import QObject, Signal
 
 from .fsm import FSMTransition, StreamerFSM
-from .models import AppSettings, Streamer, resolve_streamer_archive_dir
-from .recorder_local import LocalRecorderManager
+from .models import (
+    AppSettings,
+    Streamer,
+    resolve_configured_root_dir,
+    resolve_streamer_archive_dir,
+)
+from .net_monitor import NetworkDiagnosticsSampler
+from .recorder_local import LocalRecorderManager, recover_orphaned_segments_sync
 from .recorder_obs import ObsRecorderManager
 from .tiktok_client import TikTokHttpClient, TikTokProbeResult
+
+
+def _set_windows_sleep_inhibited(active: bool) -> None:
+    """Prevent Windows idle sleep while recording is active (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED`)."""
+    if sys.platform != "win32":
+        return
+    try:
+        # ES_CONTINUOUS = 0x80000000, ES_SYSTEM_REQUIRED = 0x00000001
+        flags = 0x80000001 if active else 0x80000000
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
 
 
 class MonitorEngine(QObject):
@@ -43,6 +63,8 @@ class MonitorEngine(QObject):
     recording_completed = Signal(object)
     # (title_i18n_key, err_or_warn_i18n_key, params_dict)
     alert_requested = Signal(str, str, dict)
+    # NetDiagnosticsSnapshot emitted on demand when popover is open or refreshed
+    net_diagnostics_updated = Signal(object)
 
     def __init__(
         self,
@@ -84,6 +106,11 @@ class MonitorEngine(QObject):
         self._next_obs_sync_at = 0.0
         self._force_heartbeat = True
         self._force_obs_probe = True
+        self._net_diag = NetworkDiagnosticsSampler()
+        self._net_diag_requested = True   # One lightweight startup probe for top-bar badge
+        self._net_diag_force_ip = True
+        self._net_diag_running = False
+        self._next_net_diag_at: float = 0.0
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -116,7 +143,8 @@ class MonitorEngine(QObject):
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(self._trigger_wake)
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=6.0)
+            # Allow enough time for active FFmpeg/OBS recordings to finalize cleanly
+            self._thread.join(timeout=25.0)
         self._thread = None
 
     def _trigger_wake(self) -> None:
@@ -226,6 +254,14 @@ class MonitorEngine(QObject):
             self._manual_cmd_queue.append(("stop", streamer_id, ""))
         self.request_wake()
 
+    def request_net_diagnostics(self, force_exit_ip: bool = False) -> None:
+        """Queue an on-demand lightweight route/IP/CDN stability probe."""
+        with self._lock:
+            self._net_diag_requested = True
+            if force_exit_ip:
+                self._net_diag_force_ip = True
+        self.request_wake()
+
     def request_connectivity_check(self) -> None:
         with self._lock:
             self._force_heartbeat = True
@@ -328,6 +364,26 @@ class MonitorEngine(QObject):
                 self._in_flight_polls.discard(sid)
             self.request_wake()
 
+    async def _run_net_diag_task(self, force_exit_ip: bool) -> None:
+        try:
+            active_summary = ""
+            if self.local_rec.has_any_session():
+                sess_list = list(self.local_rec._sessions.values())
+                if sess_list:
+                    seg_cnt = sum(len(s.segments) for s in sess_list)
+                    proto = self._settings.stream_protocol.upper()
+                    active_summary = f"● {proto} · {len(sess_list)} active · segs: {seg_cnt}"
+            snap = await self._net_diag.probe_once(
+                configured_proxy=self._settings.proxy_url,
+                force_exit_ip=force_exit_ip,
+                active_rec_summary=active_summary,
+            )
+            self.net_diagnostics_updated.emit(snap)
+        except Exception:
+            pass
+        finally:
+            self._net_diag_running = False
+
     async def _run_history_lookup_task(
         self, client: TikTokHttpClient, streamer_id: str
     ) -> None:
@@ -340,6 +396,7 @@ class MonitorEngine(QObject):
             snap.username,
             configured_proxy=self._settings.proxy_url,
             known_room_id=known_rid,
+            tiktok_cookie=self._settings.tiktok_cookie,
         )
         if info.get("ok") and info.get("room_id"):
             rid = str(info["room_id"])
@@ -362,12 +419,31 @@ class MonitorEngine(QObject):
 
     async def _async_main(self) -> None:
         self._wake_event = asyncio.Event()
-        # Run 1 background poll at a time (non-blocking task) so proxy/Akamai
-        # never chokes on concurrent bursts, while priority actions bypass this semaphore.
-        self._poll_sem = asyncio.Semaphore(1)
+        # Run up to 2 background polls concurrently (fast startup scan without triggering WAF bursts)
+        self._poll_sem = asyncio.Semaphore(2)
         own_client = self._injected_client is None
         client = self._injected_client or TikTokHttpClient()
+        next_disk_check_at = 0.0
+        sleep_inhibited = False
         try:
+            # Startup orphan-segment recovery (rescues segments left by prior unexpected crash)
+            try:
+                save_root = resolve_configured_root_dir(self._settings.save_dir)
+                recovered = await asyncio.to_thread(
+                    recover_orphaned_segments_sync, save_root
+                )
+                if recovered:
+                    self.alert_requested.emit(
+                        "alert_title",
+                        "info_segments_recovered",
+                        {
+                            "count": str(len(recovered)),
+                            "folder": str(recovered[0].parent),
+                        },
+                    )
+            except Exception:
+                pass
+
             while not self._stopping:
                 self._wake_event.clear()
                 now = time.monotonic()
@@ -395,6 +471,24 @@ class MonitorEngine(QObject):
                         self._run_history_lookup_task(client, h_sid)
                     )
                     self._poll_tasks.add(t_hist)
+
+                now_nd = time.monotonic()
+                with self._lock:
+                    if not self._net_diag_requested and now_nd >= self._next_net_diag_at:
+                        self._net_diag_requested = True
+                        self._net_diag_force_ip = True
+                    do_net_diag = self._net_diag_requested and not self._net_diag_running
+                    force_ip_flag = self._net_diag_force_ip
+                    if do_net_diag:
+                        self._net_diag_requested = False
+                        self._net_diag_force_ip = False
+                        self._net_diag_running = True
+                        self._next_net_diag_at = now_nd + 45.0
+                if do_net_diag:
+                    t_diag = asyncio.create_task(
+                        self._run_net_diag_task(force_ip_flag)
+                    )
+                    self._poll_tasks.add(t_diag)
 
                 for action, sid, extra in cmds:
                     if action == "start":
@@ -451,6 +545,44 @@ class MonitorEngine(QObject):
                             {"code": str(rc), "stderr": stderr_txt},
                         )
                     if self.local_rec.has_any_session():
+                        # Fast segment recovery: if FFmpeg exited mid-stream on a TCP drop,
+                        # respawn a clean new segment within ~1.5-3s instead of waiting for next 18s poll!
+                        for act_sid in self.local_rec.active_streamer_ids():
+                            with self._lock:
+                                act_snap = self._snapshots.get(act_sid)
+                            if act_snap is not None and act_snap.status == "status_recording":
+                                await self.local_rec.maintain_session_on_live(act_snap)
+
+                        now_dc = time.monotonic()
+                        if now_dc >= next_disk_check_at:
+                            next_disk_check_at = now_dc + 15.0
+                            low_disks = await asyncio.to_thread(
+                                self.local_rec.check_low_disk_sessions
+                            )
+                            for ld_sid, ld_path, ld_free in low_disks:
+                                await self._handle_stop_record(
+                                    ld_sid, target_after_stop="keep_live_or_offline"
+                                )
+                                self.alert_requested.emit(
+                                    "alert_title",
+                                    "err_disk_space_low_stopped",
+                                    {
+                                        "path": ld_path,
+                                        "free_mb": f"{ld_free:.0f}",
+                                    },
+                                )
+                            stalled = await asyncio.to_thread(
+                                self.local_rec.check_stalled_sessions
+                            )
+                            for _st_sid, st_name, st_kbps in stalled:
+                                self.alert_requested.emit(
+                                    "alert_title",
+                                    "warn_recording_low_bitrate",
+                                    {
+                                        "name": st_name,
+                                        "kbps": f"{st_kbps:.0f}",
+                                    },
+                                )
                         next_wake = min(next_wake, time.monotonic() + 1.5)
 
                 # 1. OBS first-15s silence/error-page circuit-breaker & 3s two-way manual stop sync!
@@ -594,6 +726,11 @@ class MonitorEngine(QObject):
                 if self.local_rec.has_any_session():
                     next_wake = min(next_wake, time.monotonic() + 1.5)
 
+                any_rec = self.local_rec.has_any_session() or self.obs_rec.has_any_session()
+                if any_rec != sleep_inhibited:
+                    _set_windows_sleep_inhibited(any_rec)
+                    sleep_inhibited = any_rec
+
                 sleep_for = max(0.25, min(20.0, next_wake - time.monotonic()))
                 if not self._wake_event.is_set():
                     try:
@@ -603,21 +740,29 @@ class MonitorEngine(QObject):
                     except asyncio.TimeoutError:
                         pass
         finally:
+            pending_tasks: list[asyncio.Task] = []
             for t in list(self._starting_tasks.values()):
                 if not t.done():
                     t.cancel()
+                    pending_tasks.append(t)
             self._starting_tasks.clear()
             for t in list(self._poll_tasks):
                 if not t.done():
                     t.cancel()
+                    pending_tasks.append(t)
             self._poll_tasks.clear()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             for rec in await self.local_rec.stop_all():
                 self.recording_completed.emit(rec)
             obs_rec = await self.obs_rec.stop_and_finalize()
             if obs_rec is not None:
                 self.recording_completed.emit(obs_rec)
+            await asyncio.to_thread(self.obs_rec.close_req_client_sync)
             if own_client:
                 await client.close()
+            if sleep_inhibited:
+                _set_windows_sleep_inhibited(False)
 
     async def _handle_start_record(
         self,
@@ -677,6 +822,7 @@ class MonitorEngine(QObject):
                         configured_proxy=self._settings.proxy_url,
                         prefer_video=(snap.mode == "mode_local_mp4"),
                         known_room_id=snap.room_id,
+                        tiktok_cookie=self._settings.tiktok_cookie,
                     )
                 finally:
                     if own_tmp:
@@ -838,6 +984,8 @@ class MonitorEngine(QObject):
             if loc_res.err_key == "err_manual_not_live"
             else fallback_st
         )
+        emit_restore: tuple[str, str, str, str, int] | None = None
+        should_alert_local = False
         with self._lock:
             if streamer_id in self._snapshots:
                 cur = self._snapshots[streamer_id]
@@ -848,15 +996,27 @@ class MonitorEngine(QObject):
                     cur.live_create_time = 0
                     cur.live_clock_offset = 0
                     cur.live_detected_mono = None
-                self.status_updated.emit(
+                emit_restore = (
                     streamer_id,
                     restore_local_st,
                     cur.room_title,
                     cur.room_id,
                     cur.live_create_time if restore_local_st != "status_offline" else 0,
                 )
+            if loc_res.err_key:
+                if is_manual:
+                    should_alert_local = True
+                else:
+                    fsm_local = self._fsms.get(streamer_id)
+                    if fsm_local is None or not fsm_local.local_err_notified:
+                        if fsm_local is not None:
+                            fsm_local.local_err_notified = True
+                        should_alert_local = True
 
-        if loc_res.err_key:
+        if emit_restore is not None:
+            self.status_updated.emit(*emit_restore)
+
+        if should_alert_local and loc_res.err_key:
             self.alert_requested.emit(
                 "alert_title", loc_res.err_key, loc_res.err_params
             )
@@ -875,6 +1035,12 @@ class MonitorEngine(QObject):
         rec1 = await self.local_rec.stop_and_finalize(streamer_id)
         if rec1 is not None:
             self.recording_completed.emit(rec1)
+        for media_dur, wall_dur in self.local_rec.pop_short_duration_warnings():
+            self.alert_requested.emit(
+                "alert_title",
+                "warn_recording_short_duration",
+                {"media_dur": media_dur, "wall_dur": wall_dur},
+            )
 
         rec2 = await self.obs_rec.stop_and_finalize(
             streamer_id, latest_nickname=latest_nick
@@ -882,6 +1048,7 @@ class MonitorEngine(QObject):
         if rec2 is not None:
             self.recording_completed.emit(rec2)
 
+        emit_stop: tuple[str, str, str, str, int] | None = None
         with self._lock:
             snap = self._snapshots.get(streamer_id)
             fsm = self._fsms.get(streamer_id)
@@ -901,13 +1068,15 @@ class MonitorEngine(QObject):
                 else:
                     new_st = target_after_stop
                 snap.status = new_st
-                self.status_updated.emit(
+                emit_stop = (
                     streamer_id,
                     new_st,
                     snap.room_title,
                     snap.room_id,
                     snap.live_create_time if new_st != "status_offline" else 0,
                 )
+        if emit_stop is not None:
+            self.status_updated.emit(*emit_stop)
 
     async def _poll_one_streamer(
         self,
@@ -936,6 +1105,7 @@ class MonitorEngine(QObject):
             is_priority=is_priority,
             fetch_offline_history=need_startup_hist,
             known_last_room_id=known_last_rid,
+            tiktok_cookie=self._settings.tiktok_cookie,
         )
         now = time.monotonic()
 
@@ -943,12 +1113,15 @@ class MonitorEngine(QObject):
             if res.display_name:
                 self.profile_fetched.emit(sid, res.display_name, "")
             if res.error == "rate_limited" and res.retry_after > 0:
-                # Retry promptly without marking TikTok as broken
+                # Gentle backoff on 403/rate-limit (18s -> 28s -> 40s -> cap 55s) so live detection stays responsive
                 with self._lock:
                     fsm = self._fsms.get(sid)
                     if fsm is not None:
+                        fsm.error_streak += 1
+                        step_delays = (18.0, 28.0, 40.0, 55.0)
+                        backoff = step_delays[min(fsm.error_streak - 1, len(step_delays) - 1)]
                         fsm.next_poll_at = (
-                            now + res.retry_after + random.uniform(0.5, 2.5)
+                            now + backoff + random.uniform(1.0, 4.0)
                         )
                 return
 
@@ -1019,6 +1192,8 @@ class MonitorEngine(QObject):
         effective_nick = snap.nickname
         custom_dir = snap.custom_save_dir
         effective_ct = snap.live_create_time
+        status_payload_changed = False
+        emit_ended_live: tuple[str, str, int, int, str] | None = None
 
         with self._lock:
             fsm = self._fsms.get(sid)
@@ -1033,6 +1208,10 @@ class MonitorEngine(QObject):
                 effective_nick = live_snap.nickname
                 custom_dir = live_snap.custom_save_dir
 
+                prev_room_title = live_snap.room_title
+                prev_room_id = live_snap.room_id
+                prev_ct = live_snap.live_create_time
+
                 if res.room_title:
                     live_snap.room_title = res.room_title
                 if res.room_id:
@@ -1046,6 +1225,7 @@ class MonitorEngine(QObject):
 
                 prev_status = live_snap.status
                 auto_rec_enabled = live_snap.auto_record
+                status_payload_changed = True
                 if live_snap.monitor_enabled:
                     transition = fsm.apply_probe(
                         prev_status,
@@ -1056,6 +1236,56 @@ class MonitorEngine(QObject):
                     )
                     live_snap.status = transition.new_status
                     if transition.new_status == "status_offline":
+                        # If the streamer just finished a live session in this app, update last_finish_time
+                        # immediately (zero extra polling / zero extra memory!)
+                        if prev_status in (
+                            "status_live",
+                            "status_away",
+                            "status_recording",
+                            "status_preparing",
+                        ):
+                            grace_offset = (
+                                max(0, int(self._settings.grace_seconds))
+                                if prev_status == "status_away"
+                                else 0
+                            )
+                            approx_end = max(1, int(time.time()) - grace_offset)
+                            ended_ft = (
+                                int(res.last_finish_time)
+                                if int(res.last_finish_time or 0) > 0
+                                else approx_end
+                            )
+                            ended_st = int(
+                                live_snap.live_create_time
+                                or live_snap.last_start_time
+                                or res.last_start_time
+                                or 0
+                            )
+                            if ended_st > 0 and ended_ft < ended_st:
+                                ended_ft = int(time.time())
+                            ended_rid = (
+                                live_snap.room_id
+                                or live_snap.last_room_id
+                                or res.last_room_id
+                                or ""
+                            )
+                            ended_title = (
+                                live_snap.room_title
+                                or res.last_room_title
+                                or ""
+                            )
+                            live_snap.last_finish_time = ended_ft
+                            if ended_rid:
+                                live_snap.last_room_id = ended_rid
+                            if ended_st > 0:
+                                live_snap.last_start_time = ended_st
+                            emit_ended_live = (
+                                sid,
+                                ended_rid,
+                                ended_st,
+                                ended_ft,
+                                ended_title,
+                            )
                         live_snap.live_create_time = 0
                         live_snap.live_clock_offset = 0
                         live_snap.live_detected_mono = None
@@ -1063,6 +1293,18 @@ class MonitorEngine(QObject):
                         if live_snap.live_detected_mono is None or transition.is_new_session:
                             live_snap.live_detected_mono = time.monotonic()
                     effective_ct = live_snap.live_create_time
+                    status_payload_changed = (
+                        transition.new_status != prev_status
+                        or transition.is_new_session
+                        or (
+                            transition.new_status != "status_offline"
+                            and (
+                                live_snap.room_id != prev_room_id
+                                or live_snap.room_title != prev_room_title
+                                or effective_ct != prev_ct
+                            )
+                        )
+                    )
 
                 if live_snap.status in (
                     "status_live",
@@ -1070,8 +1312,11 @@ class MonitorEngine(QObject):
                     "status_recording",
                 ):
                     fsm.next_poll_at = now + random.uniform(14.0, 18.0)
+                elif live_snap.is_pinned or live_snap.id == self._settings.watch_streamer_id:
+                    # Poll pinned / starred-watch streamers faster (~18-24s) so you catch them live quickly
+                    fsm.next_poll_at = now + random.uniform(18.0, 24.0)
                 else:
-                    fsm.next_poll_at = now + random.uniform(35.0, 50.0)
+                    fsm.next_poll_at = now + random.uniform(32.0, 45.0)
 
         # Ensure `<录制根目录>/<主播名称>/` subfolder exists automatically once effective name is known
         if effective_nick:
@@ -1090,9 +1335,13 @@ class MonitorEngine(QObject):
         ):
             await self._handle_stop_record(sid, target_after_stop=new_ui_status)
 
-        self.status_updated.emit(
-            sid, new_ui_status, res.room_title, res.room_id, effective_ct
-        )
+        if emit_ended_live is not None:
+            self.last_live_updated.emit(*emit_ended_live)
+
+        if status_payload_changed:
+            self.status_updated.emit(
+                sid, new_ui_status, res.room_title, res.room_id, effective_ct
+            )
 
         # Case A: Stream confirmed ended (after 45s grace) -> finalize active recording!
         if new_ui_status == "status_offline" and (
@@ -1111,14 +1360,23 @@ class MonitorEngine(QObject):
         # Case C: Stream is LIVE & Auto-Record is ON -> start Engine A or Engine B!
         should_notify = transition.should_notify_live
         if new_ui_status == "status_live" and auto_rec_enabled:
-            outcome = await self._handle_start_record(
-                sid,
-                direct_source=res.stream_url if snap.mode != "mode_obs" else "",
-                is_manual=False,
-                client=client,
-            )
-            if outcome in ("busy", "offline"):
-                should_notify = False
+            with self._lock:
+                already_starting = sid in self._starting_ids
+                if not already_starting:
+                    self._starting_ids.add(sid)
+            if not already_starting:
+                try:
+                    outcome = await self._handle_start_record(
+                        sid,
+                        direct_source=res.stream_url if snap.mode != "mode_obs" else "",
+                        is_manual=False,
+                        client=client,
+                    )
+                    if outcome in ("busy", "offline"):
+                        should_notify = False
+                finally:
+                    with self._lock:
+                        self._starting_ids.discard(sid)
 
         if should_notify:
             self.streamer_went_live.emit(sid, res.room_title, "")

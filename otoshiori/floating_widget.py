@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 from .i18n import i18n
 from .models import Streamer
 from .theme import FONT_FAMILIES, theme_mgr
+from .widgets import load_cached_avatar_pixmap
 
 
 _LIVE_FLOAT_PRIORITY = {
@@ -88,11 +89,11 @@ class FloatingAvatarBadge(QWidget):
         self._load_pixmap()
 
     def _load_pixmap(self) -> None:
-        self._pix = None
-        if self._avatar_path and os.path.isfile(self._avatar_path):
-            pm = QPixmap(self._avatar_path)
-            if not pm.isNull():
-                self._pix = pm
+        self._pix = load_cached_avatar_pixmap(self._avatar_path, target_px=64)
+
+    def set_phase(self, phase: float) -> None:
+        self._phase = phase
+        self.update()
 
     def update_state(
         self,
@@ -460,6 +461,10 @@ class FloatingStreamerRow(QFrame):
 
         self.refresh_row(phase=0.0)
 
+    def tick_phase(self, phase: float) -> None:
+        """Fast 90ms path: only animate the avatar breathing ring without rebuilding fonts/text."""
+        self.avatar.set_phase(phase)
+
     def refresh_row(self, phase: float = 0.0) -> None:
         s = self.streamer
         self.avatar.update_state(
@@ -511,6 +516,7 @@ class DesktopFloatingWidget(QWidget):
     restore_main_requested = Signal()
     closed_by_user = Signal()
     toggle_record_requested = Signal(str)
+    position_changed = Signal(int, int)
 
     SHADOW_MARGIN = 8
     CARD_WIDTH = 282
@@ -731,11 +737,38 @@ class DesktopFloatingWidget(QWidget):
         if self.isVisible():
             self._rebuild_rows(force=False)
 
+    def set_saved_position(self, x: int, y: int) -> None:
+        self._positioned_once = True
+        self.move(int(x), int(y))
+        self._clamp_to_visible_screens()
+
+    def _clamp_to_visible_screens(self) -> None:
+        screens = QGuiApplication.screens()
+        if not screens:
+            return
+        center = self.frameGeometry().center()
+        target_screen = None
+        for scr in screens:
+            if scr.availableGeometry().contains(center):
+                target_screen = scr
+                break
+        if target_screen is None:
+            target_screen = QGuiApplication.primaryScreen() or screens[0]
+        avail = target_screen.availableGeometry()
+        max_x = max(avail.left(), avail.right() - self.width() + 1)
+        max_y = max(avail.top(), avail.bottom() - self.height() + 1)
+        nx = max(avail.left(), min(self.x(), max_x))
+        ny = max(avail.top(), min(self.y(), max_y))
+        if nx != self.x() or ny != self.y():
+            self.move(nx, ny)
+
     def show_floating(self) -> None:
         self._rebuild_rows(force=True)
         if not self._positioned_once:
             self._place_default_top_right()
             self._positioned_once = True
+        else:
+            self._clamp_to_visible_screens()
         self.show()
         self.raise_()
         self._sync_timer()
@@ -869,6 +902,8 @@ class DesktopFloatingWidget(QWidget):
         outer_h = card_h + self.SHADOW_MARGIN * 2
         if self.width() != outer_w or self.height() != outer_h:
             self.setFixedSize(outer_w, outer_h)
+            if self._positioned_once:
+                self._clamp_to_visible_screens()
 
     def _sync_timer(self) -> None:
         if self.isVisible() and len(self._rows) > 0:
@@ -880,8 +915,15 @@ class DesktopFloatingWidget(QWidget):
 
     def _on_tick(self) -> None:
         self._phase = (self._phase + 0.16) % (2.0 * math.pi)
-        for row in self._rows.values():
-            row.refresh_row(self._phase)
+        cnt = getattr(self, "_tick_count", 0) + 1
+        self._tick_count = cnt
+        # Full text/clock refresh ~1/sec (every 11 ticks of 90ms); only animate ring on other ticks
+        if cnt % 11 == 0:
+            for row in self._rows.values():
+                row.refresh_row(self._phase)
+        else:
+            for row in self._rows.values():
+                row.tick_phase(self._phase)
 
     def _on_close_clicked(self) -> None:
         self.close_floating()
@@ -920,6 +962,8 @@ class DesktopFloatingWidget(QWidget):
                 and self._drag_offset is not None
             ):
                 self._drag_offset = None
+                self._clamp_to_visible_screens()
+                self.position_changed.emit(self.x(), self.y())
                 event.accept()
                 return True
         elif et == QEvent.Type.MouseButtonDblClick and isinstance(

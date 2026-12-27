@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
+import os
 from pathlib import Path
+import weakref
 
 from PySide6.QtCore import (
     Property,
@@ -76,6 +79,89 @@ class BrandMark(QWidget):
         p.end()
 
 
+_AVATAR_PIXMAP_CACHE: OrderedDict[tuple[str, int], tuple[int, QPixmap]] = OrderedDict()
+_AVATAR_CACHE_MAX = 128
+
+
+def load_cached_avatar_pixmap(avatar_path: str, target_px: int = 96) -> QPixmap | None:
+    """Return a shared, HiDPI-friendly cached QPixmap keyed by (path, target_px) with mtime validation."""
+    if not avatar_path:
+        return None
+    try:
+        st = os.stat(avatar_path)
+    except OSError:
+        return None
+    mtime_ns = st.st_mtime_ns
+    key = (avatar_path, target_px)
+    cached = _AVATAR_PIXMAP_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        _AVATAR_PIXMAP_CACHE.move_to_end(key)
+        return cached[1]
+    pm = QPixmap(avatar_path)
+    if pm.isNull():
+        return None
+    if target_px > 0 and (pm.width() > target_px or pm.height() > target_px):
+        pm = pm.scaled(
+            target_px,
+            target_px,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    _AVATAR_PIXMAP_CACHE[key] = (mtime_ns, pm)
+    _AVATAR_PIXMAP_CACHE.move_to_end(key)
+    while len(_AVATAR_PIXMAP_CACHE) > _AVATAR_CACHE_MAX:
+        _AVATAR_PIXMAP_CACHE.popitem(last=False)
+    return pm
+
+
+def clear_avatar_pixmap_cache() -> None:
+    _AVATAR_PIXMAP_CACHE.clear()
+
+
+class _SharedBreathClock:
+    """Single shared 55ms QTimer driving all visible StatusCapsule breathing animations."""
+
+    def __init__(self) -> None:
+        self._targets: weakref.WeakSet = weakref.WeakSet()
+        self._timer: QTimer | None = None
+
+    def _ensure_timer(self) -> QTimer:
+        if self._timer is None:
+            self._timer = QTimer()
+            self._timer.setInterval(55)
+            self._timer.timeout.connect(self._tick_all)
+        return self._timer
+
+    def register(self, widget) -> None:
+        self._targets.add(widget)
+        timer = self._ensure_timer()
+        if not timer.isActive():
+            timer.start()
+
+    def unregister(self, widget) -> None:
+        self._targets.discard(widget)
+        if not self._targets and self._timer is not None and self._timer.isActive():
+            self._timer.stop()
+
+    def _tick_all(self) -> None:
+        alive = list(self._targets)
+        if not alive:
+            if self._timer is not None:
+                self._timer.stop()
+            return
+        for w in alive:
+            try:
+                if w.isVisible():
+                    w._tick_breath()
+                else:
+                    self._targets.discard(w)
+            except RuntimeError:
+                self._targets.discard(w)
+
+
+_shared_breath_clock = _SharedBreathClock()
+
+
 class AvatarBadge(QWidget):
     """Circular avatar displaying cached 96x96 local image or organic initial fallback."""
 
@@ -101,11 +187,9 @@ class AvatarBadge(QWidget):
         self.update()
 
     def _load_pixmap(self) -> None:
-        self._pix = None
-        if self._avatar_path and Path(self._avatar_path).is_file():
-            pm = QPixmap(self._avatar_path)
-            if not pm.isNull():
-                self._pix = pm
+        self._pix = load_cached_avatar_pixmap(
+            self._avatar_path, target_px=self._diameter * 2
+        )
 
     def release_cache(self) -> None:
         self._pix = None
@@ -246,10 +330,6 @@ class StatusCapsule(QWidget):
         self.setFixedHeight(28)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
-        self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(55)
-        self._anim_timer.timeout.connect(self._tick_breath)
-
         i18n.language_changed.connect(self._on_visual_change)
         theme_mgr.theme_changed.connect(self._on_visual_change)
 
@@ -262,7 +342,7 @@ class StatusCapsule(QWidget):
         self._sync_animation()
 
     def hideEvent(self, event) -> None:
-        self._anim_timer.stop()
+        _shared_breath_clock.unregister(self)
         super().hideEvent(event)
 
     def set_state(
@@ -291,10 +371,9 @@ class StatusCapsule(QWidget):
             "status_recording",
             "status_away",
         ):
-            if not self._anim_timer.isActive():
-                self._anim_timer.start()
+            _shared_breath_clock.register(self)
         else:
-            self._anim_timer.stop()
+            _shared_breath_clock.unregister(self)
             self._phase = 0.0
 
     def _tick_breath(self) -> None:
@@ -1133,6 +1212,9 @@ class TikTokStatusBadge(QPushButton):
     ) -> None:
         super().__init__(parent)
         self._state = state
+        self._net_country = ""
+        self._net_rtt_ms: int | None = None
+        self._net_grade = "good"
         self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.setFixedHeight(28)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1152,12 +1234,33 @@ class TikTokStatusBadge(QPushButton):
             self._state = state
             self._refresh()
 
+    def set_net_summary(
+        self,
+        country_code: str = "",
+        rtt_ms: int | None = None,
+        grade: str = "good",
+    ) -> None:
+        cc = (country_code or "").strip().upper()
+        if (
+            cc != self._net_country
+            or rtt_ms != self._net_rtt_ms
+            or grade != self._net_grade
+        ):
+            self._net_country = cc
+            self._net_rtt_ms = rtt_ms
+            self._net_grade = grade
+            self._refresh()
+
     def _refresh(self) -> None:
         self.updateGeometry()
         self.update()
 
     def _text(self) -> str:
         if self._state == "connected":
+            if self._net_country and self._net_rtt_ms is not None:
+                return f"{self._net_country} · {self._net_rtt_ms}ms"
+            if self._net_country:
+                return f"TikTok · {self._net_country}"
             return i18n.t("tt_connected")
         if self._state == "error":
             return i18n.t("tt_error")
@@ -1180,10 +1283,21 @@ class TikTokStatusBadge(QPushButton):
         hovered = self.underMouse()
 
         if self._state == "connected":
-            bg = QColor(c["sage_bg"])
-            border = QColor(c["sage_border"])
-            dot = QColor(c["sage"])
-            fg = QColor(c["sage_badge_fg"])
+            if self._net_grade == "warn":
+                bg = QColor(c["amber_bg"])
+                border = QColor(c["amber_border"])
+                dot = QColor(c["amber"])
+                fg = QColor(c["amber"])
+            elif self._net_grade == "bad":
+                bg = QColor(c["rec_bg"])
+                border = QColor(c["rec_border"])
+                dot = QColor(c["coral"])
+                fg = QColor(c["coral"])
+            else:
+                bg = QColor(c["sage_bg"])
+                border = QColor(c["sage_border"])
+                dot = QColor(c["sage"])
+                fg = QColor(c["sage_badge_fg"])
         elif self._state == "error":
             bg = QColor(c["err_bg"])
             border = QColor(c["err_border"])
