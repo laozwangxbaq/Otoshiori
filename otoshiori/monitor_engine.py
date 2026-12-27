@@ -378,6 +378,9 @@ class MonitorEngine(QObject):
                 force_exit_ip=force_exit_ip,
                 active_rec_summary=active_summary,
             )
+            if snap.api_rtt_ms is not None or snap.cdn_rtt_ms is not None:
+                self._conn_error_streak = 0
+                self._set_conn_state("connected")
             self.net_diagnostics_updated.emit(snap)
         except Exception:
             pass
@@ -476,14 +479,14 @@ class MonitorEngine(QObject):
                 with self._lock:
                     if not self._net_diag_requested and now_nd >= self._next_net_diag_at:
                         self._net_diag_requested = True
-                        self._net_diag_force_ip = True
+                        self._net_diag_force_ip = False
                     do_net_diag = self._net_diag_requested and not self._net_diag_running
                     force_ip_flag = self._net_diag_force_ip
                     if do_net_diag:
                         self._net_diag_requested = False
                         self._net_diag_force_ip = False
                         self._net_diag_running = True
-                        self._next_net_diag_at = now_nd + 45.0
+                        self._next_net_diag_at = now_nd + 15.0
                 if do_net_diag:
                     t_diag = asyncio.create_task(
                         self._run_net_diag_task(force_ip_flag)
