@@ -69,6 +69,7 @@ from .models import (
 from .monitor_engine import MonitorEngine
 from .net_popover import NetHealthPopover
 from .net_speed import NetSpeedSampler
+from .search_page import TikTokSearchPage
 from .recorder_obs import (
     enumerate_visible_browser_windows,
     open_url_in_configured_browser,
@@ -1300,8 +1301,19 @@ class MainWindow(QMainWindow):
         self.page_history.setWidget(history_container)
         hp_col.addWidget(self.page_history, 1)
 
+        self.page_search = TikTokSearchPage(
+            get_proxy_fn=lambda: self.settings.proxy_url,
+            get_cookie_fn=lambda: self.settings.tiktok_cookie,
+            get_monitored_usernames_fn=lambda: {
+                s.username.strip().lower() for s in self.streamers
+            },
+        )
+        self.page_search.add_monitor_requested.connect(self._on_search_add_streamer)
+        self.page_search.open_profile_requested.connect(self._on_open_live_page)
+
         self.stack.addWidget(monitor_page_wrap)
         self.stack.addWidget(history_page_wrap)
+        self.stack.addWidget(self.page_search)
         main_col.addWidget(self.stack, 1)
 
     def _setup_tray(self) -> None:
@@ -2075,8 +2087,20 @@ class MainWindow(QMainWindow):
 
     # --- Interactive Handlers ---
 
+    def _on_search_add_streamer(self, username: str, nickname: str) -> None:
+        self.add_streamer_programmatic(
+            raw_username=username,
+            raw_nickname=nickname,
+            mode="mode_local_m4a",
+            group_name=self.settings.active_group,
+        )
+        self.show_toast(f"+ @{username}")
+
     def _on_tab_changed(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
+        if idx == 2 and hasattr(self, "page_search"):
+            self.page_search.sync_monitored_state()
+            self.page_search.focus_input()
         self._sync_ui_timers()
 
     def _on_sort_mode_changed(self, mode: str) -> None:

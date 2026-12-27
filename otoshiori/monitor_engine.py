@@ -694,7 +694,8 @@ class MonitorEngine(QObject):
                         next_wake = min(next_wake, now + 90.0)
                     else:
                         self._conn_error_streak += 1
-                        self._set_conn_state("error")
+                        if self._conn_error_streak >= 2:
+                            self._set_conn_state("error")
                         backoff = min(
                             120.0, 15.0 * (2 ** min(self._conn_error_streak - 1, 3))
                         )
@@ -1139,7 +1140,8 @@ class MonitorEngine(QObject):
                     streak = fsm.error_streak
                 else:
                     streak = 1
-            if streak >= 2:
+            self._conn_error_streak += 1
+            if streak >= 2 and self._conn_error_streak >= 4:
                 self._set_conn_state("error")
                 with self._lock:
                     self._next_heartbeat_at = min(

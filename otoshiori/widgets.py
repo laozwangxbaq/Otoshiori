@@ -1094,7 +1094,7 @@ class NavSegmentedBar(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._index = 0
-        self._keys = ("nav_monitor", "nav_history")
+        self._keys = ("nav_monitor", "nav_history", "nav_search")
         self._buttons: list[QPushButton] = []
 
         self.setFixedHeight(34)
