@@ -2094,7 +2094,7 @@ class MainWindow(QMainWindow):
             mode="mode_local_m4a",
             group_name=self.settings.active_group,
         )
-        self.show_toast(f"+ @{username}")
+        self._show_toast(f"+ @{username}")
 
     def _on_tab_changed(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
@@ -2346,7 +2346,7 @@ class MainWindow(QMainWindow):
                 username, nickname, is_custom, mode, obs_prof, grp = dlg.result_data()
                 clash = self._find_by_username(username)
                 if clash is not None and clash.id != s.id:
-                    self.show_toast(
+                    self._show_toast(
                         i18n.t("err_duplicate_username").format(username=username)
                     )
                     return
